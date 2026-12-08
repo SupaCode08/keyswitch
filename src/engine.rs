@@ -157,220 +157,21 @@ impl CorrectionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SequenceCheckingRule {
-    None = 0,
-    Basic = 1,
-    Replace = 2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CharClass {
-    Consonant = 0,
-    LeadingVowel = 1,
-    AboveVowel = 2,
-    BelowVowel = 3,
-    FollowingVowel = 4,
-    ToneMark = 5,
-    Special = 6,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ThaiCell {
-    pub consonant: Option<char>,
-    pub vowel: Option<char>,
-    pub tone_mark: Option<char>,
-}
-
-impl ThaiCell {
-    pub fn clear(&mut self) {
-        self.consonant = None;
-        self.vowel = None;
-        self.tone_mark = None;
-    }
-}
-
-pub fn get_character_class(c: char, rule: SequenceCheckingRule) -> CharClass {
-    let u = c as u32;
-    if (0x0E40..=0x0E44).contains(&u) {
-        CharClass::LeadingVowel
-    } else if u == 0x0E31 || (0x0E34..=0x0E37).contains(&u) || u == 0x0E47 || u == 0x0E4D {
-        CharClass::AboveVowel
-    } else if (0x0E38..=0x0E3A).contains(&u) {
-        CharClass::BelowVowel
-    } else if u == 0x0E30
-        || u == 0x0E32
-        || u == 0x0E45
-        || (rule == SequenceCheckingRule::Replace && u == 0x0E33)
-    {
-        CharClass::FollowingVowel
-    } else if (0x0E48..=0x0E4B).contains(&u) {
-        CharClass::ToneMark
-    } else if (0x0E01..=0x0E2E).contains(&u) {
-        CharClass::Consonant
-    } else {
-        CharClass::Special
-    }
-}
-
 pub fn is_thai_vowel_char(c: char) -> bool {
-    matches!(
-        get_character_class(c, SequenceCheckingRule::None),
-        CharClass::LeadingVowel
-            | CharClass::AboveVowel
-            | CharClass::BelowVowel
-            | CharClass::FollowingVowel
-    ) || c == '\u{0E33}'
+    let u = c as u32;
+    (0x0E40..=0x0E44).contains(&u)
+        || u == 0x0E31
+        || (0x0E34..=0x0E3A).contains(&u)
+        || u == 0x0E47
+        || u == 0x0E4D
+        || u == 0x0E30
+        || u == 0x0E32
+        || u == 0x0E33
+        || u == 0x0E45
 }
 
 pub fn is_thai_tone_char(c: char) -> bool {
-    get_character_class(c, SequenceCheckingRule::None) == CharClass::ToneMark
-}
-
-pub fn merge_current_cell(cell: &mut ThaiCell, c: char, rule: SequenceCheckingRule) -> i32 {
-    if rule == SequenceCheckingRule::None {
-        return 1;
-    }
-    let class = get_character_class(c, rule);
-    if class == CharClass::Consonant {
-        cell.consonant = Some(c);
-        cell.vowel = None;
-        cell.tone_mark = None;
-        return 1;
-    }
-    if class == CharClass::LeadingVowel || c == '\u{0E2F}' {
-        cell.clear();
-        return 1;
-    }
-    if c == '\u{0E4C}' {
-        if cell.tone_mark.is_some()
-            && cell.vowel.is_some()
-            && rule == SequenceCheckingRule::Replace
-        {
-            cell.vowel = None;
-            cell.tone_mark = Some(c);
-            return -1;
-        }
-        if cell.consonant.is_some()
-            && cell.tone_mark.is_none()
-            && (cell.vowel.is_none()
-                || get_character_class(cell.vowel.unwrap_or(' '), rule)
-                    != CharClass::FollowingVowel)
-        {
-            cell.tone_mark = Some(c);
-            return 1;
-        }
-        if (cell.tone_mark.is_some() || cell.vowel.is_some())
-            && rule == SequenceCheckingRule::Replace
-        {
-            cell.vowel = None;
-            cell.tone_mark = Some(c);
-            return 0;
-        }
-        return 0;
-    }
-    if c == '\u{0E4D}' {
-        if cell.tone_mark.is_some()
-            && cell.vowel.is_some()
-            && rule == SequenceCheckingRule::Replace
-        {
-            cell.vowel = Some(c);
-            cell.tone_mark = None;
-            return -1;
-        }
-        if cell.consonant.is_some() && cell.vowel.is_none() && cell.tone_mark.is_none() {
-            cell.vowel = Some(c);
-            return 1;
-        }
-        if (cell.tone_mark.is_some() || cell.vowel.is_some())
-            && rule == SequenceCheckingRule::Replace
-        {
-            cell.vowel = Some(c);
-            cell.tone_mark = None;
-            return 0;
-        }
-        return 0;
-    }
-    if class == CharClass::Special {
-        if cell.consonant.is_some()
-            && (c != '\u{0E33}'
-                || (cell.vowel.is_none() && (c != '\u{0E45}' || cell.tone_mark.is_none())))
-        {
-            cell.clear();
-            return 1;
-        }
-        return 0;
-    }
-    if class == CharClass::FollowingVowel {
-        if (c == '\u{0E30}' || c == '\u{0E45}')
-            && cell.consonant.is_some()
-            && (cell.vowel.is_none()
-                || get_character_class(cell.vowel.unwrap_or(' '), rule)
-                    != CharClass::FollowingVowel)
-        {
-            cell.clear();
-            return 1;
-        }
-        if cell.consonant.is_some() && cell.vowel.is_none() {
-            cell.vowel = Some(c);
-            return 1;
-        }
-        if cell.vowel.is_some() && rule == SequenceCheckingRule::Replace {
-            cell.vowel = Some(c);
-            return 0;
-        }
-        return 0;
-    }
-    if class == CharClass::AboveVowel || class == CharClass::BelowVowel {
-        if c == '\u{0E47}' {
-            if cell.consonant.is_some() && cell.tone_mark.is_none() && cell.vowel.is_none() {
-                cell.vowel = Some(c);
-                return 1;
-            }
-            if cell.tone_mark.is_some()
-                && cell.vowel.is_some()
-                && rule == SequenceCheckingRule::Replace
-            {
-                cell.vowel = Some(c);
-                cell.tone_mark = None;
-                return -1;
-            }
-            if (cell.tone_mark.is_some() || cell.vowel.is_some())
-                && rule == SequenceCheckingRule::Replace
-            {
-                cell.vowel = Some(c);
-                cell.tone_mark = None;
-                return 0;
-            }
-            return 0;
-        }
-        if cell.consonant.is_some() && cell.vowel.is_none() && cell.tone_mark.is_none() {
-            cell.vowel = Some(c);
-            return 1;
-        }
-        if cell.vowel.is_some() && rule == SequenceCheckingRule::Replace {
-            cell.vowel = Some(c);
-            return 0;
-        }
-        return 0;
-    }
-    if class == CharClass::ToneMark {
-        if cell.consonant.is_some()
-            && cell.tone_mark.is_none()
-            && (cell.vowel.is_none()
-                || get_character_class(cell.vowel.unwrap_or(' '), rule)
-                    != CharClass::FollowingVowel)
-        {
-            cell.tone_mark = Some(c);
-            return 1;
-        }
-        if cell.tone_mark.is_some() && rule == SequenceCheckingRule::Replace {
-            cell.tone_mark = Some(c);
-            return 0;
-        }
-        return 0;
-    }
-    1
+    (0x0E48..=0x0E4B).contains(&(c as u32))
 }
 
 const US_TO_THAI_PAIRS: &[(char, char)] = &[
@@ -718,7 +519,6 @@ pub struct WordDictFilter {
     word_slices: Vec<WordSlice>,
     trie_nodes: Vec<FlatTrieNode>,
     pub buffer: String,
-    pub last_eval: FilterEval,
 }
 
 impl WordDictFilter {
@@ -731,7 +531,6 @@ impl WordDictFilter {
             word_slices: Vec::new(),
             trie_nodes: Vec::new(),
             buffer: String::with_capacity(32),
-            last_eval: FilterEval::default(),
         };
         filter.rebuild(base_words, user_words);
         filter
@@ -874,7 +673,6 @@ impl WordDictFilter {
 
     pub fn clear_buffer(&mut self) {
         self.buffer.clear();
-        self.last_eval = FilterEval::default();
     }
 
     pub fn has_prefix(&self, prefix: &str) -> bool {
@@ -1045,8 +843,7 @@ impl WordDictFilter {
         }
 
         if full_n == 0 {
-            self.last_eval = FilterEval::default();
-            return self.last_eval.clone();
+            return FilterEval::default();
         }
 
         let full_str: String = full_norm[..full_n].iter().collect();
@@ -1054,32 +851,26 @@ impl WordDictFilter {
         if self.word_set.contains(&full_str)
             || (self.language == Language::Thai && full_n >= 4 && self.try_compose(&full_str))
         {
-            let eval = FilterEval {
+            return FilterEval {
                 is_exact_match: true,
                 is_close_match: true,
                 is_close_prefix_match: true,
             };
-            self.last_eval = eval.clone();
-            return eval;
         }
 
         if prefix_only
             && (self.has_prefix(&full_str)
                 || (self.language == Language::Thai && self.try_compose_prefix(&full_str)))
         {
-            let eval = FilterEval {
+            return FilterEval {
                 is_exact_match: false,
                 is_close_match: false,
                 is_close_prefix_match: true,
             };
-            self.last_eval = eval.clone();
-            return eval;
         }
 
         if full_n > 31 {
-            let eval = FilterEval::default();
-            self.last_eval = eval.clone();
-            return eval;
+            return FilterEval::default();
         }
 
         let n = full_n;
@@ -1196,13 +987,11 @@ impl WordDictFilter {
             d1_idx = self.trie_nodes[d1_idx as usize].next_sibling;
         }
 
-        let eval = FilterEval {
+        FilterEval {
             is_exact_match: exact_distance < 1e-6,
             is_close_match: exact_distance < allowed_distance + 1e-9,
             is_close_prefix_match: best_distance < allowed_distance + 1e-9,
-        };
-        self.last_eval = eval.clone();
-        eval
+        }
     }
 
     #[inline]
@@ -1442,6 +1231,20 @@ fn tail_is_ascii_alpha(s: &str, k: usize) -> bool {
     count == k
 }
 
+pub fn chromium_extra_backspaces(proc_name: &str, is_first_word: bool, backspaces: usize) -> usize {
+    if is_first_word
+        && backspaces >= 2
+        && matches!(
+            proc_name,
+            "chrome" | "msedge" | "brave" | "opera" | "vivaldi"
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
 pub struct RightLangEngine {
     pub mode: CorrectionMode,
     pub auto_start: bool,
@@ -1456,7 +1259,6 @@ pub struct RightLangEngine {
     pub thai_filter: WordDictFilter,
     pub active_process_name: String,
     pub active_language: Language,
-    pub current_cell: ThaiCell,
     pub char_counts: Vec<i32>,
     pub thai_vowels: usize,
     pub thai_tone_marks: usize,
@@ -1495,7 +1297,6 @@ impl RightLangEngine {
             thai_filter,
             active_process_name: String::new(),
             active_language: Language::English,
-            current_cell: ThaiCell::default(),
             char_counts: Vec::with_capacity(16),
             thai_vowels: 0,
             thai_tone_marks: 0,
@@ -1527,10 +1328,6 @@ impl RightLangEngine {
         }
     }
 
-    pub fn active_checking_rule(&self) -> SequenceCheckingRule {
-        SequenceCheckingRule::None
-    }
-
     pub fn effective_mode(&self) -> CorrectionMode {
         if matches!(
             self.active_process_name.as_str(),
@@ -1544,7 +1341,6 @@ impl RightLangEngine {
     pub fn clear_current_word(&mut self) {
         self.eng_filter.clear_buffer();
         self.thai_filter.clear_buffer();
-        self.current_cell.clear();
         self.char_counts.clear();
         self.thai_vowels = 0;
         self.thai_tone_marks = 0;
@@ -1567,22 +1363,15 @@ impl RightLangEngine {
         self.last_undo_backspaces = 0;
     }
 
-    pub fn clear_buffers(&mut self) {
-        self.reset_all_buffers();
-    }
-
     fn recompute_thai_metrics(&mut self) {
-        let rule = self.active_checking_rule();
         self.thai_vowels = 0;
         self.thai_tone_marks = 0;
-        self.current_cell.clear();
         for c in self.thai_filter.buffer.chars() {
             if is_thai_vowel_char(c) {
                 self.thai_vowels += 1;
             } else if is_thai_tone_char(c) {
                 self.thai_tone_marks += 1;
             }
-            let _ = merge_current_cell(&mut self.current_cell, c, rule);
         }
     }
 
@@ -1602,8 +1391,6 @@ impl RightLangEngine {
                 self.char_counts = std::mem::take(&mut self.last_space_char_counts);
                 self.active_language = self.last_space_lang;
                 self.recompute_thai_metrics();
-                self.eng_filter.last_eval = FilterEval::default();
-                self.thai_filter.last_eval = FilterEval::default();
             }
             return;
         }
@@ -1615,8 +1402,6 @@ impl RightLangEngine {
             self.clear_current_word();
         } else {
             self.recompute_thai_metrics();
-            self.eng_filter.last_eval = FilterEval::default();
-            self.thai_filter.last_eval = FilterEval::default();
         }
     }
 
@@ -1761,7 +1546,6 @@ impl RightLangEngine {
             }
             return None;
         }
-        let rule = self.active_checking_rule();
 
         if raw_char == ' ' || raw_char == '\n' || raw_char == '\t' {
             if self.eng_filter.buffer.is_empty() {
@@ -1971,8 +1755,7 @@ impl RightLangEngine {
             self.thai_tone_marks += 1;
         }
 
-        let cell_delta = merge_current_cell(&mut self.current_cell, thai_c, rule);
-        self.char_counts.push(cell_delta);
+        self.char_counts.push(1);
 
         if eff_mode != CorrectionMode::Online {
             return None;
@@ -2270,7 +2053,7 @@ impl RightLangEngine {
                     .trim_end_matches(ENG_TRIM_END)
                     .to_lowercase();
                 if is_sane_user_word_en(&w) && self.eng_filter.add_user_word(&w) {
-                    let _ = self.save_all_user_settings();
+                    let _ = self.save_user_dicts_only();
                 }
             }
             Language::Thai => {
@@ -2282,18 +2065,13 @@ impl RightLangEngine {
                     && is_sane_user_word_th(&w)
                     && self.thai_filter.add_user_word(&w)
                 {
-                    let _ = self.save_all_user_settings();
+                    let _ = self.save_user_dicts_only();
                 }
             }
         }
     }
 
-    pub fn load_config_if_exists(&mut self) {
-        let base = active_storage_dir();
-        let cfg_path = base.join("data").join("config.txt");
-        let Ok(raw) = fs::read_to_string(&cfg_path) else {
-            return;
-        };
+    pub fn load_config_str(&mut self, raw: &str) {
         let mut section = "";
         let mut seen_online = false;
         for line in raw.lines() {
@@ -2336,6 +2114,15 @@ impl RightLangEngine {
                 "misc" => {
                     if let Some(rest) = t.strip_prefix("ui-lang ") {
                         self.thai_ui = !rest.trim().eq_ignore_ascii_case("en");
+                    } else if let Some(rest) = t.strip_prefix("mode ") {
+                        let m = rest.trim();
+                        self.mode = if m.eq_ignore_ascii_case("offline") {
+                            CorrectionMode::Offline
+                        } else if m.eq_ignore_ascii_case("disabled") {
+                            CorrectionMode::Disabled
+                        } else {
+                            CorrectionMode::Online
+                        };
                     }
                 }
                 _ => {}
@@ -2343,13 +2130,15 @@ impl RightLangEngine {
         }
     }
 
-    pub fn save_all_user_settings(&self) -> Result<(), String> {
+    pub fn load_config_if_exists(&mut self) {
         let base = active_storage_dir();
-        let data_dir = base.join("data");
-        let dict_dir = base.join("dict");
-        fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&dict_dir).map_err(|e| e.to_string())?;
+        let cfg_path = base.join("data").join("config.txt");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            self.load_config_str(&raw);
+        }
+    }
 
+    pub fn format_config_str(&self) -> String {
         let mut cfg_lines = vec!["[online]".to_string()];
         if self.learn_new_word {
             cfg_lines.push("learn".to_string());
@@ -2367,17 +2156,47 @@ impl RightLangEngine {
             "ui-lang {}",
             if self.thai_ui { "th" } else { "en" }
         ));
-        fs::write(data_dir.join("config.txt"), cfg_lines.join("\r\n"))
-            .map_err(|e| e.to_string())?;
+        let mode_val = match self.mode {
+            CorrectionMode::Online => "online",
+            CorrectionMode::Offline => "offline",
+            CorrectionMode::Disabled => "disabled",
+        };
+        cfg_lines.push(format!("mode {mode_val}"));
+        cfg_lines.join("\r\n")
+    }
 
+    pub fn save_config_only(&self) -> Result<(), String> {
+        let base = active_storage_dir();
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        write_file_atomic(&data_dir.join("config.txt"), &self.format_config_str())
+    }
+
+    pub fn save_user_dicts_only(&self) -> Result<(), String> {
+        let base = active_storage_dir();
+        let dict_dir = base.join("dict");
+        fs::create_dir_all(&dict_dir).map_err(|e| e.to_string())?;
         let user_en: Vec<String> = self.eng_filter.user_words.iter().cloned().collect();
         let user_th: Vec<String> = self.thai_filter.user_words.iter().cloned().collect();
-        fs::write(dict_dir.join("user.en.txt"), user_en.join("\r\n"))
-            .map_err(|e| e.to_string())?;
-        fs::write(dict_dir.join("user.th.txt"), user_th.join("\r\n"))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        write_file_atomic(&dict_dir.join("user.en.txt"), &user_en.join("\r\n"))?;
+        write_file_atomic(&dict_dir.join("user.th.txt"), &user_th.join("\r\n"))
     }
+
+    pub fn save_all_user_settings(&self) -> Result<(), String> {
+        self.save_config_only()?;
+        self.save_user_dicts_only()
+    }
+}
+
+pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    fs::write(&tmp_path, content).map_err(|e| e.to_string())?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        e.to_string()
+    })
 }
 
 pub fn active_storage_dir() -> PathBuf {
@@ -3118,5 +2937,43 @@ mod tests {
             avg_ms < 5.0,
             "Evaluation too slow: {avg_ms:.3} ms/key ({elapsed:?} for {total_keys} keys)"
         );
+    }
+
+    #[test]
+    fn test_chromium_extra_backspaces_first_word_only() {
+        assert_eq!(chromium_extra_backspaces("chrome", true, 4), 1);
+        assert_eq!(chromium_extra_backspaces("msedge", true, 2), 1);
+        assert_eq!(chromium_extra_backspaces("brave", true, 4), 1);
+        assert_eq!(chromium_extra_backspaces("chrome", false, 4), 0);
+        assert_eq!(chromium_extra_backspaces("chrome", true, 1), 0);
+        assert_eq!(chromium_extra_backspaces("notepad", true, 4), 0);
+        assert_eq!(chromium_extra_backspaces("discord", true, 4), 0);
+    }
+
+    #[test]
+    fn test_mode_persistence_roundtrip_and_atomic_write() {
+        let mut eng = make_test_engine();
+        eng.mode = CorrectionMode::Offline;
+        eng.thai_ui = false;
+        let serialized = eng.format_config_str();
+        assert!(serialized.contains("mode offline"));
+        assert!(serialized.contains("ui-lang en"));
+
+        let mut eng2 = make_test_engine();
+        eng2.load_config_str(&serialized);
+        assert_eq!(eng2.mode, CorrectionMode::Offline);
+        assert!(!eng2.thai_ui);
+
+        eng2.mode = CorrectionMode::Disabled;
+        let serialized2 = eng2.format_config_str();
+        let mut eng3 = make_test_engine();
+        eng3.load_config_str(&serialized2);
+        assert_eq!(eng3.mode, CorrectionMode::Disabled);
+
+        let tmp_file = std::env::temp_dir().join("keyswitch_atomic_test.txt");
+        write_file_atomic(&tmp_file, &serialized2).expect("atomic write should succeed");
+        let read_back = fs::read_to_string(&tmp_file).expect("read back");
+        assert_eq!(read_back, serialized2);
+        let _ = fs::remove_file(&tmp_file);
     }
 }

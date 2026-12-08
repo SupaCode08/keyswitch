@@ -262,7 +262,7 @@ fn main() {
             }
         }
         if !frames.is_empty() {
-            write_multi_ico_file(&PathBuf::from("keyswitch.ico"), &frames);
+            write_multi_ico_file(&out_path.join("keyswitch.ico"), &frames);
             let obj_path = out_path.join("keyswitch_icon.o");
             write_multi_coff_rsrc_object(&obj_path, &frames);
             println!("cargo:rustc-link-arg={}", obj_path.display());

@@ -3,9 +3,9 @@
 mod engine;
 
 use engine::{
-    extract_embedded_data_to_dir, reconcile_replacement_queue, us_to_thai_char, vk_to_us_char,
-    CorrectionMode, DeferredKey, Language, NotificationBanner, PendingOsReplacement,
-    RightLangEngine, APP_AUTHOR, APP_BRAND_NAME,
+    chromium_extra_backspaces, extract_embedded_data_to_dir, reconcile_replacement_queue,
+    us_to_thai_char, vk_to_us_char, CorrectionMode, DeferredKey, Language, NotificationBanner,
+    PendingOsReplacement, RightLangEngine, APP_AUTHOR, APP_BRAND_NAME,
 };
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,7 @@ const ICON_24_BGRA: &[u8] = include_bytes!("../assets/icon_24.bgra");
 const ICON_32_BGRA: &[u8] = include_bytes!("../assets/icon_32.bgra");
 const ICON_48_BGRA: &[u8] = include_bytes!("../assets/icon_48.bgra");
 const ICON_64_BGRA: &[u8] = include_bytes!("../assets/icon_64.bgra");
+const EMBEDDED_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/keyswitch.ico"));
 
 static IS_INJECTING: AtomicBool = AtomicBool::new(false);
 static DEFER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -325,35 +326,6 @@ unsafe fn create_keyswitch_hicon(size: i32, mode: CorrectionMode) -> HICON {
         src_sz as i32,
         0,
     )
-}
-
-fn write_keyswitch_ico_file(path: &Path) {
-    let sizes = [16usize, 24, 32, 48, 64];
-    let frames: Vec<(usize, Vec<u8>)> = sizes
-        .iter()
-        .map(|&s| (s, build_keyswitch_icon_dib(s, CorrectionMode::Online)))
-        .collect();
-    let count = frames.len() as u16;
-    let mut ico = Vec::new();
-    ico.extend_from_slice(&0u16.to_le_bytes());
-    ico.extend_from_slice(&1u16.to_le_bytes());
-    ico.extend_from_slice(&count.to_le_bytes());
-    let mut offset = 6u32 + (frames.len() as u32) * 16;
-    for (sz, dib) in &frames {
-        ico.push(*sz as u8);
-        ico.push(*sz as u8);
-        ico.push(0);
-        ico.push(0);
-        ico.extend_from_slice(&1u16.to_le_bytes());
-        ico.extend_from_slice(&32u16.to_le_bytes());
-        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
-        ico.extend_from_slice(&offset.to_le_bytes());
-        offset += dib.len() as u32;
-    }
-    for (_, dib) in &frames {
-        ico.extend_from_slice(dib);
-    }
-    let _ = std::fs::write(path, ico);
 }
 
 unsafe fn add_or_update_tray_icon(
@@ -1945,6 +1917,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if let Some(arc) = guard.as_ref() {
                             if let Ok(mut st) = arc.lock() {
                                 st.engine.mode = new_mode;
+                                let _ = st.engine.save_config_only();
                             }
                         }
                     }
@@ -1972,7 +1945,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 arc.lock().ok().map(|mut st| {
                                     st.engine.thai_ui = !st.engine.thai_ui;
                                     st.draft.thai_ui = st.engine.thai_ui;
-                                    let _ = st.engine.save_all_user_settings();
+                                    let _ = st.engine.save_config_only();
                                     (st.engine.mode, view_title())
                                 })
                             })
@@ -2686,9 +2659,36 @@ unsafe fn set_clipboard_unicode_text(text: &str) -> bool {
     }
 }
 
+unsafe fn read_clipboard_unicode_text() -> Option<String> {
+    if OpenClipboard(null_mut()) == 0 {
+        return None;
+    }
+    let mut out = None;
+    let h_data = GetClipboardData(CF_UNICODETEXT);
+    if !h_data.is_null() {
+        let ptr = winapi::um::winbase::GlobalLock(h_data) as *const u16;
+        if !ptr.is_null() {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 65536 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let orig = String::from_utf16_lossy(slice);
+            winapi::um::winbase::GlobalUnlock(h_data);
+            if !orig.is_empty() {
+                out = Some(orig);
+            }
+        }
+    }
+    CloseClipboard();
+    out
+}
+
 unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiState>>) {
     IS_INJECTING.store(true, Ordering::SeqCst);
+    let _guard = InjectionGuard;
 
+    let prev_clip = read_clipboard_unicode_text();
     let seq_before = GetClipboardSequenceNumber();
 
     let mut copy_inputs: [INPUT; 7] = std::mem::zeroed();
@@ -2719,34 +2719,23 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
     );
 
     let t0 = Instant::now();
+    let mut copied_ok = false;
     while t0.elapsed().as_millis() < 450 {
         if GetClipboardSequenceNumber() != seq_before {
+            copied_ok = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 
-    let mut converted_opt: Option<(String, String)> = None;
-    if OpenClipboard(null_mut()) != 0 {
-        let h_data = GetClipboardData(CF_UNICODETEXT);
-        if !h_data.is_null() {
-            let ptr = winapi::um::winbase::GlobalLock(h_data) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 65536 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                let orig = String::from_utf16_lossy(slice);
-                winapi::um::winbase::GlobalUnlock(h_data);
-                if !orig.is_empty() {
-                    let conv = engine::convert_string_language(&orig);
-                    converted_opt = Some((orig, conv));
-                }
-            }
-        }
-        CloseClipboard();
+    if !copied_ok {
+        return;
     }
+
+    let converted_opt = read_clipboard_unicode_text().map(|orig| {
+        let conv = engine::convert_string_language(&orig);
+        (orig, conv)
+    });
 
     if let Some((orig, conv)) = converted_opt {
         if set_clipboard_unicode_text(&conv) {
@@ -2776,6 +2765,11 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
             };
             switch_windows_input_language(hwnd, target_lang);
 
+            if let Some(old_clip) = prev_clip {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let _ = set_clipboard_unicode_text(&old_clip);
+            }
+
             if let Ok(mut st) = state_arc.lock() {
                 if st.engine.show_popup {
                     st.engine.notification = Some(NotificationBanner {
@@ -2795,7 +2789,6 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
     }
 
     std::thread::sleep(std::time::Duration::from_millis(25));
-    IS_INJECTING.store(false, Ordering::SeqCst);
 }
 
 fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
@@ -2842,16 +2835,11 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         None
                     };
                     if let Some(rep) = rep_opt {
-                        let extra_bs = if is_first_word_in_field
-                            && rep.backspaces >= 2
-                            && matches!(
-                                last_proc_name.as_str(),
-                                "chrome" | "msedge" | "brave" | "opera" | "vivaldi"
-                            ) {
-                            1
-                        } else {
-                            0
-                        };
+                        let extra_bs = chromium_extra_backspaces(
+                            &last_proc_name,
+                            is_first_word_in_field,
+                            rep.backspaces,
+                        );
                         if let Some(target) = execute_os_replacement(
                             fg,
                             &rep,
@@ -2889,16 +2877,11 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         None
                     };
                     if let Some(rep) = rep_opt {
-                        let extra_bs = if is_first_word_in_field
-                            && rep.backspaces >= 2
-                            && matches!(
-                                last_proc_name.as_str(),
-                                "chrome" | "msedge" | "brave" | "opera" | "vivaldi"
-                            ) {
-                            1
-                        } else {
-                            0
-                        };
+                        let extra_bs = chromium_extra_backspaces(
+                            &last_proc_name,
+                            is_first_word_in_field,
+                            rep.backspaces,
+                        );
                         if let Some(target) = execute_os_replacement(
                             fg,
                             &rep,
@@ -2953,16 +2936,11 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         None
                     };
                     if let Some(rep) = rep_opt {
-                        let extra_bs = if is_first_word_in_field
-                            && rep.backspaces >= 2
-                            && matches!(
-                                last_proc_name.as_str(),
-                                "chrome" | "msedge" | "brave" | "opera" | "vivaldi"
-                            ) {
-                            1
-                        } else {
-                            0
-                        };
+                        let extra_bs = chromium_extra_backspaces(
+                            &last_proc_name,
+                            is_first_word_in_field,
+                            rep.backspaces,
+                        );
                         if let Some(target) = execute_os_replacement(
                             fg,
                             &rep,
@@ -3241,6 +3219,10 @@ fn is_windows_autostart_enabled() -> bool {
     false
 }
 
+fn ps_single_quote_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
 fn apply_windows_autostart_for_exe(exe_path: &Path, enable: bool) {
     let exe_str = exe_path.to_string_lossy().to_string();
     let work_dir = exe_path
@@ -3282,14 +3264,17 @@ fn apply_windows_autostart_for_exe(exe_path: &Path, enable: bool) {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         if let Some(lnk) = startup_shortcut_path() {
-            let lnk_str = lnk.to_string_lossy().to_string();
+            let lnk_esc = ps_single_quote_escape(&lnk.to_string_lossy());
+            let exe_esc = ps_single_quote_escape(&exe_str);
+            let ico_esc = ps_single_quote_escape(&ico_path);
+            let wd_esc = ps_single_quote_escape(&work_dir);
             let ps = format!(
                 "$ws = New-Object -ComObject WScript.Shell; \
-                 $s = $ws.CreateShortcut('{lnk_str}'); \
-                 $s.TargetPath = '{exe_str}'; \
+                 $s = $ws.CreateShortcut('{lnk_esc}'); \
+                 $s.TargetPath = '{exe_esc}'; \
                  $s.Arguments = '--autostart'; \
-                 $s.IconLocation = '{ico_path},0'; \
-                 $s.WorkingDirectory = '{work_dir}'; \
+                 $s.IconLocation = '{ico_esc},0'; \
+                 $s.WorkingDirectory = '{wd_esc}'; \
                  $s.Description = 'KeySwitch — Thai/English Keyboard Auto-Switcher'; \
                  $s.Save()"
             );
@@ -3321,6 +3306,39 @@ fn apply_windows_autostart_registry(enable: bool) {
     }
 }
 
+fn dir_size_kb(dir: &Path) -> u32 {
+    let mut total: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_dir() {
+                        stack.push(p);
+                    } else {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    ((total + 1023) / 1024).min(u32::MAX as u64) as u32
+}
+
+fn run_reg_add(args: &[&str]) -> Result<(), String> {
+    let status = std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("reg add failed with status {status}"))
+    }
+}
+
 fn perform_self_install_custom(
     create_desktop_shortcut: bool,
     enable_autostart: bool,
@@ -3349,42 +3367,39 @@ fn perform_self_install_custom(
 
     let _ = std::fs::remove_file(install_dir.join("keyswitch.ico"));
     let ico_file = install_dir.join("keyswitch_v2.ico");
-    write_keyswitch_ico_file(&ico_file);
+    std::fs::write(&ico_file, EMBEDDED_ICO).map_err(|e| e.to_string())?;
 
     let target_str = target_exe.to_string_lossy().to_string();
     let ico_str = ico_file.to_string_lossy().to_string();
+    let install_dir_str = install_dir.to_string_lossy().to_string();
+    let size_kb_str = dir_size_kb(&install_dir).to_string();
 
     apply_windows_autostart_for_exe(&target_exe, enable_autostart);
 
     let uninst_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\KeySwitch";
-    let _ = std::process::Command::new("reg")
-        .args(["add", uninst_key, "/v", "DisplayName", "/d", APP_BRAND_NAME, "/f"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = std::process::Command::new("reg")
-        .args(["add", uninst_key, "/v", "Publisher", "/d", APP_AUTHOR, "/f"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = std::process::Command::new("reg")
-        .args(["add", uninst_key, "/v", "DisplayVersion", "/d", "2.0", "/f"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = std::process::Command::new("reg")
-        .args(["add", uninst_key, "/v", "DisplayIcon", "/d", &ico_str, "/f"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = std::process::Command::new("reg")
-        .args([
-            "add",
-            uninst_key,
-            "/v",
-            "UninstallString",
-            "/d",
-            &format!("\"{target_str}\" --uninstall"),
-            "/f",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    run_reg_add(&["add", uninst_key, "/v", "DisplayName", "/t", "REG_SZ", "/d", APP_BRAND_NAME, "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "Publisher", "/t", "REG_SZ", "/d", APP_AUTHOR, "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", "2.0", "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "DisplayIcon", "/t", "REG_SZ", "/d", &ico_str, "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "InstallLocation", "/t", "REG_SZ", "/d", &install_dir_str, "/f"])?;
+    run_reg_add(&[
+        "add",
+        uninst_key,
+        "/v",
+        "UninstallString",
+        "/t",
+        "REG_SZ",
+        "/d",
+        &format!("\"{target_str}\" --uninstall"),
+        "/f",
+    ])?;
+    run_reg_add(&["add", uninst_key, "/v", "EstimatedSize", "/t", "REG_DWORD", "/d", &size_kb_str, "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "NoModify", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "NoRepair", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+
+    let target_esc = ps_single_quote_escape(&target_str);
+    let ico_esc = ps_single_quote_escape(&ico_str);
+    let wd_esc = ps_single_quote_escape(&install_dir_str);
 
     let dt_part = if create_desktop_shortcut {
         format!(
@@ -3392,12 +3407,11 @@ fn perform_self_install_custom(
              $lnk1 = Join-Path $dt 'KeySwitch.lnk'; \
              Remove-Item $lnk1 -Force -ErrorAction SilentlyContinue; \
              $s1 = $ws.CreateShortcut($lnk1); \
-             $s1.TargetPath = '{target_str}'; \
-             $s1.IconLocation = '{ico_str},0'; \
-             $s1.WorkingDirectory = '{}'; \
+             $s1.TargetPath = '{target_esc}'; \
+             $s1.IconLocation = '{ico_esc},0'; \
+             $s1.WorkingDirectory = '{wd_esc}'; \
              $s1.Description = 'KeySwitch — Thai/English Keyboard Auto-Switcher'; \
-             $s1.Save(); ",
-            install_dir.display()
+             $s1.Save(); "
         )
     } else {
         String::new()
@@ -3410,12 +3424,11 @@ fn perform_self_install_custom(
          $lnk2 = Join-Path $sm 'KeySwitch.lnk'; \
          Remove-Item $lnk2 -Force -ErrorAction SilentlyContinue; \
          $s2 = $ws.CreateShortcut($lnk2); \
-         $s2.TargetPath = '{target_str}'; \
-         $s2.IconLocation = '{ico_str},0'; \
-         $s2.WorkingDirectory = '{}'; \
+         $s2.TargetPath = '{target_esc}'; \
+         $s2.IconLocation = '{ico_esc},0'; \
+         $s2.WorkingDirectory = '{wd_esc}'; \
          $s2.Description = 'KeySwitch — Thai/English Keyboard Auto-Switcher'; \
-         $s2.Save()",
-        install_dir.display()
+         $s2.Save()"
     );
     let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
