@@ -2971,7 +2971,9 @@ mod tests {
         assert_eq!(eng3.mode, CorrectionMode::Disabled);
 
         let tmp_file = std::env::temp_dir().join("keyswitch_atomic_test.txt");
-        write_file_atomic(&tmp_file, &serialized2).expect("atomic write should succeed");
+        write_file_atomic(&tmp_file, &serialized).expect("initial atomic write should succeed");
+        assert_eq!(fs::read_to_string(&tmp_file).expect("read initial"), serialized);
+        write_file_atomic(&tmp_file, &serialized2).expect("overwrite atomic write should succeed");
         let read_back = fs::read_to_string(&tmp_file).expect("read back");
         assert_eq!(read_back, serialized2);
         let _ = fs::remove_file(&tmp_file);

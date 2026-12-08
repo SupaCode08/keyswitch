@@ -2766,7 +2766,7 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
             switch_windows_input_language(hwnd, target_lang);
 
             if let Some(old_clip) = prev_clip {
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                std::thread::sleep(std::time::Duration::from_millis(140));
                 let _ = set_clipboard_unicode_text(&old_clip);
             }
 
