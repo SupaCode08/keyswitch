@@ -300,19 +300,19 @@ unsafe fn show_native_tray_popup_menu(hwnd: HWND, snap: TrayMenuSnap) {
         hmenu,
         chk(snap.mode == CorrectionMode::Online),
         CMD_MODE_ONLINE,
-        to_wstring(if th { "แก้ไขอัตโนมัติ (Online)" } else { "Auto Mode (Online)" }).as_ptr(),
+        to_wstring(CorrectionMode::Online.label(th)).as_ptr(),
     );
     AppendMenuW(
         hmenu,
         chk(snap.mode == CorrectionMode::Offline),
         CMD_MODE_OFFLINE,
-        to_wstring(if th { "แก้ไขโดยผู้ใช้ (Offline)" } else { "Manual Mode (Offline)" }).as_ptr(),
+        to_wstring(CorrectionMode::Offline.label(th)).as_ptr(),
     );
     AppendMenuW(
         hmenu,
         chk(snap.mode == CorrectionMode::Disabled),
         CMD_MODE_DISABLED,
-        to_wstring(if th { "ไม่ใช้งาน" } else { "Disabled" }).as_ptr(),
+        to_wstring(CorrectionMode::Disabled.label(th)).as_ptr(),
     );
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
