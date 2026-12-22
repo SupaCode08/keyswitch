@@ -3,14 +3,15 @@
 mod engine;
 
 use engine::{
-    chromium_extra_backspaces, extract_embedded_data_to_dir, reconcile_replacement_queue,
-    us_to_thai_char, vk_to_us_char, CorrectionMode, DeferredKey, Language, NotificationBanner,
-    PendingOsReplacement, RightLangEngine, APP_AUTHOR, APP_BRAND_NAME,
+    chromium_extra_backspaces, convert_string_language_smart, extract_embedded_data_to_dir,
+    reconcile_replacement_queue, us_to_thai_char, vk_to_us_char_for_lang, CorrectionMode,
+    DeferredKey, Language, NotificationBanner, NotificationKind, PendingOsReplacement,
+    RightLangEngine, APP_AUTHOR, APP_BRAND_NAME, APP_VERSION,
 };
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -23,10 +24,8 @@ use winapi::um::shellapi::{
     NOTIFYICONDATAW,
 };
 use winapi::um::wingdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
-    DeleteObject, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS,
-    RGB, SRCCOPY, TRANSPARENT,
+    CreateFontW, CreateSolidBrush, DeleteObject, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, DEFAULT_CHARSET, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS, RGB, TRANSPARENT,
 };
 use winapi::um::winuser::*;
 
@@ -50,8 +49,6 @@ const TIMER_TOAST_FADE: usize = 102;
 const TIMER_TRAY_RETRY: usize = 103;
 const TRAY_ICON_UID: u32 = 9901;
 
-static WM_TASKBARCREATED: AtomicU32 = AtomicU32::new(0);
-
 const ICON_16_BGRA: &[u8] = include_bytes!("../assets/icon_16.bgra");
 const ICON_24_BGRA: &[u8] = include_bytes!("../assets/icon_24.bgra");
 const ICON_32_BGRA: &[u8] = include_bytes!("../assets/icon_32.bgra");
@@ -59,15 +56,17 @@ const ICON_48_BGRA: &[u8] = include_bytes!("../assets/icon_48.bgra");
 const ICON_64_BGRA: &[u8] = include_bytes!("../assets/icon_64.bgra");
 const EMBEDDED_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/keyswitch.ico"));
 
+static WM_TASKBARCREATED: AtomicU32 = AtomicU32::new(0);
 static IS_INJECTING: AtomicBool = AtomicBool::new(false);
 static DEFER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DEFER_ABORTED: AtomicBool = AtomicBool::new(false);
+static SMART_CAPS_ENABLED: AtomicBool = AtomicBool::new(true);
 static ACTIVE_BUF_SC: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_SEL_SC: AtomicU8 = AtomicU8::new(0);
-static MAIN_HWND: Mutex<usize> = Mutex::new(0);
-static TOAST_HWND: Mutex<usize> = Mutex::new(0);
-static HOOK_SENDER: Mutex<Option<Sender<HookEvent>>> = Mutex::new(None);
-static GLOBAL_APP_STATE: Mutex<Option<Arc<Mutex<AppUiState>>>> = Mutex::new(None);
+static MAIN_HWND_ATOM: AtomicUsize = AtomicUsize::new(0);
+static TOAST_HWND_ATOM: AtomicUsize = AtomicUsize::new(0);
+static HOOK_TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
+static GLOBAL_APP_STATE: OnceLock<Arc<Mutex<AppUiState>>> = OnceLock::new();
 static DEFERRED_KEYS: Mutex<Vec<(DeferredKey, usize)>> = Mutex::new(Vec::new());
 
 struct InjectionGuard;
@@ -79,47 +78,7 @@ impl Drop for InjectionGuard {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ConfigDraft {
-    learn_new_word: bool,
-    show_popup: bool,
-    switch_buffer_shortcut: String,
-    switch_select_shortcut: String,
-    thai_ui: bool,
-}
-
-impl ConfigDraft {
-    fn from_engine(eng: &RightLangEngine) -> Self {
-        Self {
-            learn_new_word: eng.learn_new_word,
-            show_popup: eng.show_popup,
-            switch_buffer_shortcut: eng.switch_buffer_shortcut.clone(),
-            switch_select_shortcut: eng.switch_select_shortcut.clone(),
-            thai_ui: eng.thai_ui,
-        }
-    }
-
-    fn defaults() -> Self {
-        Self {
-            learn_new_word: true,
-            show_popup: true,
-            switch_buffer_shortcut: "Shift + Backspace".to_string(),
-            switch_select_shortcut: "Shift + Caps Lock".to_string(),
-            thai_ui: true,
-        }
-    }
-
-    fn apply_to_engine(&self, eng: &mut RightLangEngine) {
-        eng.learn_new_word = self.learn_new_word;
-        eng.show_popup = self.show_popup;
-        eng.switch_buffer_shortcut = self.switch_buffer_shortcut.clone();
-        eng.switch_select_shortcut = self.switch_select_shortcut.clone();
-        eng.thai_ui = self.thai_ui;
-        sync_active_shortcut_atomics(eng);
-    }
-}
-
-fn sync_active_shortcut_atomics(eng: &RightLangEngine) {
+fn sync_engine_atomics(eng: &RightLangEngine) {
     let b = match eng.switch_buffer_shortcut.as_str() {
         "Ctrl + Backspace" => 1,
         "Pause" => 2,
@@ -131,12 +90,7 @@ fn sync_active_shortcut_atomics(eng: &RightLangEngine) {
     };
     ACTIVE_BUF_SC.store(b, Ordering::Relaxed);
     ACTIVE_SEL_SC.store(s, Ordering::Relaxed);
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveView {
-    InstallerWizard,
-    ConfigForm,
+    SMART_CAPS_ENABLED.store(eng.smart_caps_lock, Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone)]
@@ -145,31 +99,14 @@ enum HookEvent {
     Boundary { ch: char, hwnd: usize },
     Backspace,
     ClearBuffer,
+    CheckCapsOnSwitch { hwnd: usize },
     SwitchBufferShortcut { hwnd: usize },
     SwitchSelectedShortcut { hwnd: usize },
     ToggleMode,
 }
 
-#[derive(Clone, Copy)]
-struct ClickRegion {
-    rect: RECT,
-    action_id: u32,
-}
-
 struct AppUiState {
     engine: RightLangEngine,
-    draft: ConfigDraft,
-    active_view: ActiveView,
-    is_installer_process: bool,
-    inst_step: u8,
-    inst_desktop_shortcut: bool,
-    inst_autostart: bool,
-    inst_launch_now: bool,
-    win_w: i32,
-    win_h: i32,
-    hover_pos: (i32, i32),
-    regions: Vec<ClickRegion>,
-    status_banner: Option<String>,
     toast_undo_rect: RECT,
     toast_mute_rect: RECT,
 }
@@ -178,53 +115,15 @@ const CMD_MODE_ONLINE: usize = 1001;
 const CMD_MODE_OFFLINE: usize = 1002;
 const CMD_MODE_DISABLED: usize = 1003;
 const CMD_TOGGLE_AUTOSTART: usize = 1004;
-const CMD_OPEN_CONFIG: usize = 1005;
+const CMD_SHOW_STATUS: usize = 1005;
+const CMD_TOGGLE_SMART_CAPS: usize = 1006;
 const CMD_TOGGLE_UI_LANG: usize = 1007;
 const CMD_EXIT: usize = 1008;
-
-const ACT_CLOSE_DIALOG: u32 = 20;
-const ACT_CFG_TOGGLE_LEARN: u32 = 21;
-const ACT_CFG_TOGGLE_POPUP: u32 = 22;
-const ACT_CFG_CYCLE_BUF_SC: u32 = 23;
-const ACT_CFG_CYCLE_SEL_SC: u32 = 24;
-const ACT_CFG_CYCLE_UI_LANG: u32 = 25;
-const ACT_CFG_SAVE_OK: u32 = 26;
-const ACT_CFG_APPLY: u32 = 27;
-const ACT_CFG_RESET: u32 = 28;
-
-const ACT_INST_TOGGLE_DESKTOP: u32 = 70;
-const ACT_INST_TOGGLE_AUTOSTART: u32 = 71;
-const ACT_INST_TOGGLE_LAUNCH: u32 = 72;
-const ACT_INST_RUN_NOW: u32 = 73;
-const ACT_INST_EXIT: u32 = 74;
-const ACT_INST_NEXT: u32 = 75;
-const ACT_INST_BACK: u32 = 76;
+const CMD_TOGGLE_POPUP: usize = 1009;
+const CMD_TOGGLE_LEARN: usize = 1010;
 
 fn to_wstring(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn view_dimensions(view: ActiveView) -> (i32, i32) {
-    match view {
-        ActiveView::InstallerWizard => (500, 360),
-        ActiveView::ConfigForm => (430, 294),
-    }
-}
-
-fn view_title() -> &'static str {
-    APP_BRAND_NAME
-}
-
-fn center_screen_pos(win_w: i32, win_h: i32) -> (i32, i32) {
-    unsafe {
-        let mut rect: RECT = std::mem::zeroed();
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut _, 0) != 0 {
-            let x = rect.left + ((rect.right - rect.left - win_w) / 2).max(0);
-            let y = rect.top + ((rect.bottom - rect.top - win_h) / 2).max(0);
-            return (x, y);
-        }
-    }
-    (200, 200)
 }
 
 fn bottom_right_workarea_pos(win_w: i32, win_h: i32) -> (i32, i32) {
@@ -237,6 +136,17 @@ fn bottom_right_workarea_pos(win_w: i32, win_h: i32) -> (i32, i32) {
         }
     }
     (100, 100)
+}
+
+fn pt_in_rect(pt: (i32, i32), r: &RECT) -> bool {
+    pt.0 >= r.left && pt.0 <= r.right && pt.1 >= r.top && pt.1 <= r.bottom
+}
+
+fn is_chromium_proc(proc_name: &str) -> bool {
+    matches!(
+        proc_name,
+        "chrome" | "msedge" | "brave" | "opera" | "vivaldi"
+    )
 }
 
 fn select_embedded_icon_bgra(target_size: usize) -> (usize, &'static [u8]) {
@@ -274,7 +184,6 @@ fn build_keyswitch_icon_dib(size: usize, mode: CorrectionMode) -> Vec<u8> {
     dib.extend_from_slice(&0u32.to_le_bytes());
 
     let mut and_mask = vec![0u8; row_mask_bytes * src_sz];
-
     for y_inv in 0..src_sz {
         let src_y = src_sz - 1 - y_inv;
         for x in 0..src_sz {
@@ -283,7 +192,6 @@ fn build_keyswitch_icon_dib(size: usize, mode: CorrectionMode) -> Vec<u8> {
             let mut g = raw[i + 1];
             let mut r = raw[i + 2];
             let a = raw[i + 3];
-
             match mode {
                 CorrectionMode::Online => {}
                 CorrectionMode::Offline => {
@@ -300,7 +208,6 @@ fn build_keyswitch_icon_dib(size: usize, mode: CorrectionMode) -> Vec<u8> {
                     b = gray;
                 }
             }
-
             dib.extend_from_slice(&[b, g, r, a]);
             if a < 16 {
                 let byte_idx = y_inv * row_mask_bytes + (x / 8);
@@ -309,7 +216,6 @@ fn build_keyswitch_icon_dib(size: usize, mode: CorrectionMode) -> Vec<u8> {
             }
         }
     }
-
     dib.extend_from_slice(&and_mask);
     dib
 }
@@ -328,11 +234,7 @@ unsafe fn create_keyswitch_hicon(size: i32, mode: CorrectionMode) -> HICON {
     )
 }
 
-unsafe fn add_or_update_tray_icon(
-    hwnd: HWND,
-    mode: CorrectionMode,
-    is_add: bool,
-) -> bool {
+unsafe fn add_or_update_tray_icon(hwnd: HWND, mode: CorrectionMode, is_add: bool) -> bool {
     let icon_sz = GetSystemMetrics(SM_CXSMICON).max(16);
     let h_icon = create_keyswitch_hicon(icon_sz, mode);
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -374,62 +276,29 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &mut nid);
 }
 
-unsafe fn show_native_tray_popup_menu(
-    hwnd: HWND,
-    th: bool,
-    mode: CorrectionMode,
-    auto_start: bool,
-) {
+unsafe fn show_native_tray_popup_menu(hwnd: HWND, eng: &RightLangEngine) {
     let hmenu = CreatePopupMenu();
     if hmenu.is_null() {
         return;
     }
-
-    let f_online = MF_STRING
-        | if mode == CorrectionMode::Online {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    let f_offline = MF_STRING
-        | if mode == CorrectionMode::Offline {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    let f_disabled = MF_STRING
-        | if mode == CorrectionMode::Disabled {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    let f_autostart = MF_STRING | if auto_start { MF_CHECKED } else { MF_UNCHECKED };
+    let th = eng.thai_ui;
+    let chk = |b: bool| MF_STRING | if b { MF_CHECKED } else { MF_UNCHECKED };
 
     AppendMenuW(
         hmenu,
-        f_online,
+        chk(eng.mode == CorrectionMode::Online),
         CMD_MODE_ONLINE,
-        to_wstring(if th {
-            "แก้ไขอัตโนมัติ"
-        } else {
-            "Auto Mode"
-        })
-        .as_ptr(),
+        to_wstring(if th { "แก้ไขอัตโนมัติ (Online)" } else { "Auto Mode (Online)" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
-        f_offline,
+        chk(eng.mode == CorrectionMode::Offline),
         CMD_MODE_OFFLINE,
-        to_wstring(if th {
-            "แก้ไขโดยผู้ใช้"
-        } else {
-            "Manual Mode"
-        })
-        .as_ptr(),
+        to_wstring(if th { "แก้ไขโดยผู้ใช้ (Offline)" } else { "Manual Mode (Offline)" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
-        f_disabled,
+        chk(eng.mode == CorrectionMode::Disabled),
         CMD_MODE_DISABLED,
         to_wstring(if th { "ไม่ใช้งาน" } else { "Disabled" }).as_ptr(),
     );
@@ -438,23 +307,32 @@ unsafe fn show_native_tray_popup_menu(
 
     AppendMenuW(
         hmenu,
-        f_autostart,
-        CMD_TOGGLE_AUTOSTART,
+        chk(eng.smart_caps_lock),
+        CMD_TOGGLE_SMART_CAPS,
         to_wstring(if th {
-            "เริ่มเมื่อเปิดเครื่อง"
+            "Smart Caps Lock (ไทยไม่ติด Caps)"
         } else {
-            "Auto Start"
+            "Smart Caps Lock (Auto-off in Thai)"
         })
         .as_ptr(),
     );
-
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
-
     AppendMenuW(
         hmenu,
-        MF_STRING,
-        CMD_OPEN_CONFIG,
-        to_wstring(if th { "ตั้งค่า..." } else { "Settings..." }).as_ptr(),
+        chk(eng.show_popup),
+        CMD_TOGGLE_POPUP,
+        to_wstring(if th { "แสดงแจ้งเตือนเมื่อสลับภาษา" } else { "Show Notifications" }).as_ptr(),
+    );
+    AppendMenuW(
+        hmenu,
+        chk(eng.learn_new_word),
+        CMD_TOGGLE_LEARN,
+        to_wstring(if th { "เรียนรู้คำใหม่อัตโนมัติ" } else { "Learn New Words" }).as_ptr(),
+    );
+    AppendMenuW(
+        hmenu,
+        chk(eng.auto_start),
+        CMD_TOGGLE_AUTOSTART,
+        to_wstring(if th { "เริ่มเมื่อเปิดเครื่อง" } else { "Auto Start" }).as_ptr(),
     );
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
@@ -463,12 +341,7 @@ unsafe fn show_native_tray_popup_menu(
         hmenu,
         MF_STRING,
         CMD_TOGGLE_UI_LANG,
-        to_wstring(if th {
-            "ภาษาเมนู: English"
-        } else {
-            "UI Language: ภาษาไทย"
-        })
-        .as_ptr(),
+        to_wstring(if th { "ภาษาเมนู: English" } else { "UI Language: ภาษาไทย" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
@@ -479,7 +352,6 @@ unsafe fn show_native_tray_popup_menu(
 
     let mut pt: POINT = std::mem::zeroed();
     GetCursorPos(&mut pt);
-
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
         hmenu,
@@ -498,65 +370,8 @@ unsafe fn show_native_tray_popup_menu(
     }
 }
 
-unsafe fn open_dialog_view_safe(hwnd: HWND, view: ActiveView) {
-    let (client_w, client_h, title_str) = {
-        let arc_opt = GLOBAL_APP_STATE
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned());
-        let Some(arc) = arc_opt else { return };
-        let Ok(mut st) = arc.lock() else { return };
-        st.active_view = view;
-        st.status_banner = None;
-        if view == ActiveView::ConfigForm {
-            st.draft = ConfigDraft::from_engine(&st.engine);
-        }
-        let (cw, ch) = view_dimensions(view);
-        st.win_w = cw;
-        st.win_h = ch;
-        let t = view_title();
-        (cw, ch, t)
-    };
-
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: client_w,
-        bottom: client_h,
-    };
-    AdjustWindowRectEx(&mut rc, style, 0, 0);
-    let outer_w = rc.right - rc.left;
-    let outer_h = rc.bottom - rc.top;
-    let (x, y) = center_screen_pos(outer_w, outer_h);
-
-    SetWindowTextW(hwnd, to_wstring(title_str).as_ptr());
-    SetWindowPos(hwnd, HWND_TOP, x, y, outer_w, outer_h, SWP_SHOWWINDOW);
-    SetForegroundWindow(hwnd);
-    InvalidateRect(hwnd, null_mut(), 1);
-}
-
-unsafe fn close_dialog_to_tray_safe(hwnd: HWND) {
-    let is_inst = {
-        let arc_opt = GLOBAL_APP_STATE
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned());
-        let Some(arc) = arc_opt else { return };
-        let Ok(mut st) = arc.lock() else { return };
-        st.draft = ConfigDraft::from_engine(&st.engine);
-        st.status_banner = None;
-        st.is_installer_process
-    };
-    if is_inst {
-        PostQuitMessage(0);
-        return;
-    }
-    ShowWindow(hwnd, SW_HIDE);
-}
-
 unsafe fn create_ui_font(px_height: i32, bold: bool) -> HFONT {
-    let font_name = to_wstring("Segoe UI");
+    let face = to_wstring("Segoe UI");
     CreateFontW(
         -px_height,
         0,
@@ -571,28 +386,22 @@ unsafe fn create_ui_font(px_height: i32, bold: bool) -> HFONT {
         0,
         CLEARTYPE_QUALITY,
         0,
-        font_name.as_ptr(),
+        face.as_ptr(),
     )
 }
 
-unsafe fn draw_solid_rect(hdc: HDC, r: &RECT, color: u32) {
-    let br = CreateSolidBrush(color);
-    FillRect(hdc, r, br);
-    DeleteObject(br as HGDIOBJ);
-}
-
 unsafe fn draw_border_rect(hdc: HDC, r: &RECT, fill_col: u32, border_col: u32) {
-    let br_fill = CreateSolidBrush(fill_col);
-    FillRect(hdc, r, br_fill);
-    DeleteObject(br_fill as HGDIOBJ);
-    let br_border = CreateSolidBrush(border_col);
-    FrameRect(hdc, r, br_border);
-    DeleteObject(br_border as HGDIOBJ);
+    let fb = CreateSolidBrush(fill_col);
+    FillRect(hdc, r, fb);
+    DeleteObject(fb as HGDIOBJ);
+    let bb = CreateSolidBrush(border_col);
+    FrameRect(hdc, r, bb);
+    DeleteObject(bb as HGDIOBJ);
 }
 
 unsafe fn draw_text_left(hdc: HDC, x: i32, y: i32, w: i32, h: i32, text: &str, color: u32) {
     SetTextColor(hdc, color);
-    let mut rc = RECT {
+    let mut r = RECT {
         left: x,
         top: y,
         right: x + w,
@@ -602,27 +411,9 @@ unsafe fn draw_text_left(hdc: HDC, x: i32, y: i32, w: i32, h: i32, text: &str, c
     DrawTextW(
         hdc,
         ws.as_ptr(),
-        (ws.len() - 1) as i32,
-        &mut rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-}
-
-unsafe fn draw_text_wrap(hdc: HDC, x: i32, y: i32, w: i32, h: i32, text: &str, color: u32) {
-    SetTextColor(hdc, color);
-    let mut rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
-    let ws = to_wstring(text);
-    DrawTextW(
-        hdc,
-        ws.as_ptr(),
-        (ws.len() - 1) as i32,
-        &mut rc,
-        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+        (ws.len() as i32) - 1,
+        &mut r,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 }
 
@@ -633,1061 +424,28 @@ unsafe fn draw_text_center(hdc: HDC, r: &RECT, text: &str, color: u32) {
     DrawTextW(
         hdc,
         ws.as_ptr(),
-        (ws.len() - 1) as i32,
+        (ws.len() as i32) - 1,
         &mut rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 }
 
 unsafe fn draw_keyswitch_badge(hdc: HDC, cx: i32, cy: i32, radius: i32, mode: CorrectionMode) {
-    let sz = (radius * 2).max(16);
-    let h_icon = create_keyswitch_hicon(sz, mode);
+    let dim = (radius * 2).max(16);
+    let h_icon = create_keyswitch_hicon(dim, mode);
     if !h_icon.is_null() {
         DrawIconEx(
             hdc,
-            cx - radius,
-            cy - radius,
+            cx - dim / 2,
+            cy - dim / 2,
             h_icon,
-            sz,
-            sz,
+            dim,
+            dim,
             0,
             null_mut(),
             0x0003,
         );
         DestroyIcon(h_icon);
-    }
-}
-
-fn pt_in_rect(pt: (i32, i32), r: &RECT) -> bool {
-    pt.0 >= r.left && pt.0 < r.right && pt.1 >= r.top && pt.1 < r.bottom
-}
-
-unsafe fn draw_button(
-    hdc: HDC,
-    state: &mut AppUiState,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    label: &str,
-    action_id: u32,
-    primary: bool,
-) {
-    let rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
-    let hovered = pt_in_rect(state.hover_pos, &rc);
-    let (fill, border, txt_col) = if primary {
-        if hovered {
-            (RGB(18, 128, 145), RGB(12, 95, 110), RGB(255, 255, 255))
-        } else {
-            (RGB(14, 98, 114), RGB(10, 72, 86), RGB(255, 255, 255))
-        }
-    } else if hovered {
-        (RGB(224, 240, 244), RGB(14, 116, 130), RGB(15, 15, 15))
-    } else {
-        (RGB(232, 234, 238), RGB(175, 178, 184), RGB(15, 15, 15))
-    };
-    draw_border_rect(hdc, &rc, fill, border);
-    draw_text_center(hdc, &rc, label, txt_col);
-    state.regions.push(ClickRegion {
-        rect: rc,
-        action_id,
-    });
-}
-
-unsafe fn draw_wizard_button(
-    hdc: HDC,
-    state: &mut AppUiState,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    label: &str,
-    action_id: u32,
-    enabled: bool,
-    focused: bool,
-) {
-    let rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
-    if !enabled {
-        draw_border_rect(hdc, &rc, RGB(236, 236, 236), RGB(204, 204, 204));
-        draw_text_center(hdc, &rc, label, RGB(150, 150, 150));
-        return;
-    }
-    let hovered = pt_in_rect(state.hover_pos, &rc);
-    let (fill, border) = if hovered {
-        (RGB(226, 241, 245), RGB(14, 116, 130))
-    } else if focused {
-        (RGB(225, 234, 238), RGB(14, 108, 124))
-    } else {
-        (RGB(228, 228, 228), RGB(172, 172, 172))
-    };
-    draw_border_rect(hdc, &rc, fill, border);
-    if focused {
-        let inner = RECT {
-            left: x + 1,
-            top: y + 1,
-            right: x + w - 1,
-            bottom: y + h - 1,
-        };
-        let br = CreateSolidBrush(RGB(14, 108, 124));
-        FrameRect(hdc, &inner, br);
-        DeleteObject(br as HGDIOBJ);
-    }
-    draw_text_center(hdc, &rc, label, RGB(18, 20, 24));
-    state.regions.push(ClickRegion {
-        rect: rc,
-        action_id,
-    });
-}
-
-unsafe fn draw_checkbox_row(
-    hdc: HDC,
-    state: &mut AppUiState,
-    x: i32,
-    y: i32,
-    w: i32,
-    checked: bool,
-    label: &str,
-    action_id: u32,
-) {
-    let rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + 24,
-    };
-    let box_rc = RECT {
-        left: x + 2,
-        top: y + 4,
-        right: x + 18,
-        bottom: y + 20,
-    };
-    let hovered = pt_in_rect(state.hover_pos, &rc);
-    let fill = if hovered {
-        RGB(230, 245, 248)
-    } else {
-        RGB(255, 255, 255)
-    };
-    let border = if checked {
-        RGB(14, 116, 130)
-    } else {
-        RGB(145, 148, 155)
-    };
-    draw_border_rect(hdc, &box_rc, fill, border);
-    if checked {
-        draw_text_center(hdc, &box_rc, "✓", RGB(14, 116, 130));
-    }
-    draw_text_left(hdc, x + 24, y, w - 24, 24, label, RGB(18, 20, 25));
-    state.regions.push(ClickRegion {
-        rect: rc,
-        action_id,
-    });
-}
-
-unsafe fn render_ui_to_dc(hdc: HDC, state: &mut AppUiState) {
-    state.regions.clear();
-    let w = state.win_w;
-    let h = state.win_h;
-    SetBkMode(hdc, TRANSPARENT as i32);
-
-    let h_font_reg = create_ui_font(14, false);
-    let h_font_bold = create_ui_font(14, true);
-    let h_font_small = create_ui_font(13, false);
-    let h_font_title = create_ui_font(22, true);
-
-    let old_font = SelectObject(hdc, h_font_reg as HGDIOBJ);
-    let full_rc = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    draw_solid_rect(hdc, &full_rc, RGB(243, 244, 246));
-
-    match state.active_view {
-        ActiveView::InstallerWizard => {
-            render_installer_wizard_dc(
-                hdc,
-                state,
-                h_font_reg,
-                h_font_bold,
-                h_font_small,
-                h_font_title,
-            );
-        }
-        ActiveView::ConfigForm => {
-            render_config_dc(hdc, state, h_font_reg, h_font_bold);
-        }
-    }
-
-    SelectObject(hdc, old_font);
-    DeleteObject(h_font_reg as HGDIOBJ);
-    DeleteObject(h_font_bold as HGDIOBJ);
-    DeleteObject(h_font_small as HGDIOBJ);
-    DeleteObject(h_font_title as HGDIOBJ);
-}
-
-unsafe fn render_installer_wizard_dc(
-    hdc: HDC,
-    state: &mut AppUiState,
-    h_font_reg: HFONT,
-    h_font_bold: HFONT,
-    h_font_small: HFONT,
-    h_font_title: HFONT,
-) {
-    let w = state.win_w;
-    let h = state.win_h;
-    let sidebar_w = 164;
-    let bar_y = h - 46;
-
-    let left_rc = RECT {
-        left: 0,
-        top: 0,
-        right: sidebar_w,
-        bottom: bar_y,
-    };
-    draw_solid_rect(hdc, &left_rc, RGB(12, 66, 80));
-
-    let accent1 = RECT {
-        left: 0,
-        top: bar_y - 120,
-        right: sidebar_w,
-        bottom: bar_y - 116,
-    };
-    draw_solid_rect(hdc, &accent1, RGB(22, 108, 122));
-
-    let accent2 = RECT {
-        left: 0,
-        top: bar_y - 116,
-        right: sidebar_w,
-        bottom: bar_y,
-    };
-    draw_solid_rect(hdc, &accent2, RGB(16, 82, 98));
-
-    let frame_rc = RECT {
-        left: 52,
-        top: 26,
-        right: 112,
-        bottom: 86,
-    };
-    draw_border_rect(hdc, &frame_rc, RGB(255, 255, 255), RGB(195, 232, 236));
-    draw_keyswitch_badge(hdc, 82, 56, 24, CorrectionMode::Online);
-
-    SelectObject(hdc, h_font_bold as HGDIOBJ);
-    let brand_rc = RECT {
-        left: 10,
-        top: 98,
-        right: sidebar_w - 10,
-        bottom: 120,
-    };
-    draw_text_center(hdc, &brand_rc, "KeySwitch 2.0", RGB(255, 255, 255));
-
-    SelectObject(hdc, h_font_small as HGDIOBJ);
-    let sub_rc = RECT {
-        left: 10,
-        top: 120,
-        right: sidebar_w - 10,
-        bottom: 138,
-    };
-    draw_text_center(hdc, &sub_rc, "Rust Native Engine", RGB(168, 238, 224));
-
-    let step_txt = match state.inst_step {
-        0 => "ขั้นตอน 1 / 3",
-        1 => "ขั้นตอน 2 / 3",
-        _ => "ขั้นตอน 3 / 3",
-    };
-    let step_rc = RECT {
-        left: 14,
-        top: bar_y - 34,
-        right: sidebar_w - 14,
-        bottom: bar_y - 14,
-    };
-    draw_text_center(hdc, &step_rc, step_txt, RGB(180, 235, 226));
-
-    let right_rc = RECT {
-        left: sidebar_w,
-        top: 0,
-        right: w,
-        bottom: bar_y,
-    };
-    draw_solid_rect(hdc, &right_rc, RGB(255, 255, 255));
-
-    let cx = sidebar_w + 22;
-    let cw = w - sidebar_w - 40;
-
-    match state.inst_step {
-        0 => {
-            SelectObject(hdc, h_font_title as HGDIOBJ);
-            draw_text_wrap(
-                hdc,
-                cx,
-                22,
-                cw,
-                64,
-                "ยินดีต้อนรับสู่ตัวติดตั้ง\nKeySwitch 2.0",
-                RGB(15, 20, 28),
-            );
-
-            SelectObject(hdc, h_font_reg as HGDIOBJ);
-            draw_text_wrap(
-                hdc,
-                cx,
-                96,
-                cw,
-                130,
-                "ตัวช่วยติดตั้งนี้จะติดตั้งโปรแกรม KeySwitch 2.0 ลงในเครื่องคอมพิวเตอร์ของคุณ\n\nโปรแกรมสลับภาษาแป้นพิมพ์ไทย-อังกฤษอัตโนมัติ เขียนด้วย Rust Native ทำงานเร็วและใช้ทรัพยากรเครื่องน้อยมาก",
-                RGB(35, 40, 48),
-            );
-
-            draw_text_left(
-                hdc,
-                cx,
-                bar_y - 36,
-                cw,
-                22,
-                "คลิก ถัดไป เพื่อดำเนินการต่อ",
-                RGB(25, 30, 38),
-            );
-        }
-        1 => {
-            SelectObject(hdc, h_font_title as HGDIOBJ);
-            draw_text_left(
-                hdc,
-                cx,
-                18,
-                cw,
-                32,
-                "ตัวเลือกการติดตั้ง",
-                RGB(15, 20, 28),
-            );
-
-            let local_app_data =
-                std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".to_string());
-            let dest_str = format!(r"{}\Programs\KeySwitch", local_app_data);
-
-            SelectObject(hdc, h_font_bold as HGDIOBJ);
-            draw_text_left(hdc, cx, 62, cw, 20, "โฟลเดอร์ปลายทาง:", RGB(30, 38, 48));
-
-            let path_box = RECT {
-                left: cx,
-                top: 86,
-                right: cx + cw,
-                bottom: 112,
-            };
-            draw_border_rect(hdc, &path_box, RGB(248, 250, 252), RGB(195, 202, 210));
-            SelectObject(hdc, h_font_small as HGDIOBJ);
-            draw_text_left(hdc, cx + 8, 86, cw - 16, 26, &dest_str, RGB(14, 108, 124));
-
-            SelectObject(hdc, h_font_bold as HGDIOBJ);
-            draw_text_left(hdc, cx, 128, cw, 20, "การตั้งค่าเพิ่มเติม:", RGB(30, 38, 48));
-
-            SelectObject(hdc, h_font_reg as HGDIOBJ);
-            let d_sc = state.inst_desktop_shortcut;
-            let a_st = state.inst_autostart;
-            let l_nw = state.inst_launch_now;
-
-            draw_checkbox_row(
-                hdc,
-                state,
-                cx,
-                154,
-                cw,
-                d_sc,
-                "สร้างไอคอนบนหน้าจอ Desktop",
-                ACT_INST_TOGGLE_DESKTOP,
-            );
-            draw_checkbox_row(
-                hdc,
-                state,
-                cx,
-                182,
-                cw,
-                a_st,
-                "เริ่มทำงานอัตโนมัติเมื่อเปิดเครื่อง Windows",
-                ACT_INST_TOGGLE_AUTOSTART,
-            );
-            draw_checkbox_row(
-                hdc,
-                state,
-                cx,
-                210,
-                cw,
-                l_nw,
-                "เปิดใช้งานบน System Tray ทันทีหลังติดตั้ง",
-                ACT_INST_TOGGLE_LAUNCH,
-            );
-
-            if let Some(err_msg) = &state.status_banner {
-                SelectObject(hdc, h_font_small as HGDIOBJ);
-                draw_text_wrap(hdc, cx, 244, cw, 44, err_msg, RGB(185, 35, 35));
-            } else {
-                SelectObject(hdc, h_font_reg as HGDIOBJ);
-                draw_text_left(
-                    hdc,
-                    cx,
-                    bar_y - 36,
-                    cw,
-                    22,
-                    "คลิก ติดตั้ง เพื่อเริ่มการติดตั้ง",
-                    RGB(25, 30, 38),
-                );
-            }
-        }
-        _ => {
-            SelectObject(hdc, h_font_title as HGDIOBJ);
-            draw_text_wrap(
-                hdc,
-                cx,
-                22,
-                cw,
-                64,
-                "ติดตั้ง KeySwitch 2.0\nเสร็จสมบูรณ์",
-                RGB(14, 96, 80),
-            );
-
-            let pb_bg = RECT {
-                left: cx,
-                top: 98,
-                right: cx + cw,
-                bottom: 114,
-            };
-            draw_border_rect(hdc, &pb_bg, RGB(232, 238, 240), RGB(175, 192, 198));
-            let pb_fill = RECT {
-                left: cx + 1,
-                top: 99,
-                right: cx + cw - 1,
-                bottom: 113,
-            };
-            draw_solid_rect(hdc, &pb_fill, RGB(22, 172, 128));
-
-            SelectObject(hdc, h_font_reg as HGDIOBJ);
-            draw_text_wrap(
-                hdc,
-                cx,
-                128,
-                cw,
-                110,
-                "ติดตั้งโปรแกรม KeySwitch 2.0 และสร้างไอคอนเรียบร้อยแล้ว\n\nคุณสามารถคลิกไอคอน KeySwitch ที่มุมขวาล่างของ Taskbar (System Tray) เพื่อปรับตั้งค่าได้ตลอดเวลา",
-                RGB(35, 40, 48),
-            );
-
-            draw_text_left(
-                hdc,
-                cx,
-                bar_y - 36,
-                cw,
-                22,
-                "คลิก เสร็จสิ้น เพื่อปิดตัวติดตั้ง",
-                RGB(25, 30, 38),
-            );
-        }
-    }
-
-    let sep_rc = RECT {
-        left: 0,
-        top: bar_y,
-        right: w,
-        bottom: bar_y + 1,
-    };
-    draw_solid_rect(hdc, &sep_rc, RGB(205, 208, 212));
-
-    let bar_rc = RECT {
-        left: 0,
-        top: bar_y + 1,
-        right: w,
-        bottom: h,
-    };
-    draw_solid_rect(hdc, &bar_rc, RGB(240, 240, 240));
-
-    SelectObject(hdc, h_font_reg as HGDIOBJ);
-    let btn_y = bar_y + 11;
-    let btn_w = 82;
-    let btn_h = 24;
-
-    match state.inst_step {
-        0 => {
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 270,
-                btn_y,
-                btn_w,
-                btn_h,
-                "< ย้อนกลับ",
-                ACT_INST_BACK,
-                false,
-                false,
-            );
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 182,
-                btn_y,
-                btn_w,
-                btn_h,
-                "ถัดไป >",
-                ACT_INST_NEXT,
-                true,
-                true,
-            );
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 94,
-                btn_y,
-                btn_w,
-                btn_h,
-                "ยกเลิก",
-                ACT_INST_EXIT,
-                true,
-                false,
-            );
-        }
-        1 => {
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 270,
-                btn_y,
-                btn_w,
-                btn_h,
-                "< ย้อนกลับ",
-                ACT_INST_BACK,
-                true,
-                false,
-            );
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 182,
-                btn_y,
-                btn_w,
-                btn_h,
-                "ติดตั้ง",
-                ACT_INST_RUN_NOW,
-                true,
-                true,
-            );
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 94,
-                btn_y,
-                btn_w,
-                btn_h,
-                "ยกเลิก",
-                ACT_INST_EXIT,
-                true,
-                false,
-            );
-        }
-        _ => {
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 270,
-                btn_y,
-                btn_w,
-                btn_h,
-                "< ย้อนกลับ",
-                ACT_INST_BACK,
-                false,
-                false,
-            );
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 182,
-                btn_y,
-                btn_w,
-                btn_h,
-                "เสร็จสิ้น",
-                ACT_INST_EXIT,
-                true,
-                true,
-            );
-            draw_wizard_button(
-                hdc,
-                state,
-                w - 94,
-                btn_y,
-                btn_w,
-                btn_h,
-                "ยกเลิก",
-                ACT_INST_EXIT,
-                false,
-                false,
-            );
-        }
-    }
-}
-
-unsafe fn render_config_dc(
-    hdc: HDC,
-    state: &mut AppUiState,
-    h_font_reg: HFONT,
-    h_font_bold: HFONT,
-) {
-    let th = state.draft.thai_ui;
-    let w = state.win_w;
-
-    let g1 = RECT {
-        left: 12,
-        top: 12,
-        right: w - 12,
-        bottom: 94,
-    };
-    draw_border_rect(hdc, &g1, RGB(255, 255, 255), RGB(205, 210, 218));
-    SelectObject(hdc, h_font_bold as HGDIOBJ);
-    draw_text_left(
-        hdc,
-        22,
-        16,
-        w - 44,
-        22,
-        if th { "ทั่วไป" } else { "General" },
-        RGB(14, 75, 90),
-    );
-
-    SelectObject(hdc, h_font_reg as HGDIOBJ);
-    let learn = state.draft.learn_new_word;
-    let show_p = state.draft.show_popup;
-
-    draw_checkbox_row(
-        hdc,
-        state,
-        22,
-        40,
-        w - 44,
-        learn,
-        if th {
-            "เรียนรู้คำใหม่โดยอัตโนมัติ"
-        } else {
-            "Automatically learn new word"
-        },
-        ACT_CFG_TOGGLE_LEARN,
-    );
-    draw_checkbox_row(
-        hdc,
-        state,
-        22,
-        64,
-        w - 44,
-        show_p,
-        if th {
-            "แสดงหน้าต่างแจ้งเตือนมุมขวาล่าง"
-        } else {
-            "Show popup notification"
-        },
-        ACT_CFG_TOGGLE_POPUP,
-    );
-
-    let g2 = RECT {
-        left: 12,
-        top: 104,
-        right: w - 12,
-        bottom: 218,
-    };
-    draw_border_rect(hdc, &g2, RGB(255, 255, 255), RGB(205, 210, 218));
-    SelectObject(hdc, h_font_bold as HGDIOBJ);
-    draw_text_left(
-        hdc,
-        22,
-        108,
-        w - 44,
-        22,
-        if th {
-            "ปุ่มลัดและภาษา"
-        } else {
-            "Shortcuts & Language"
-        },
-        RGB(14, 75, 90),
-    );
-
-    SelectObject(hdc, h_font_reg as HGDIOBJ);
-    draw_text_left(
-        hdc,
-        22,
-        134,
-        185,
-        24,
-        if th {
-            "เปลี่ยนภาษาคำล่าสุด:"
-        } else {
-            "Switch input buffer:"
-        },
-        RGB(20, 24, 32),
-    );
-    let buf_sc = state.draft.switch_buffer_shortcut.clone();
-    draw_button(
-        hdc,
-        state,
-        212,
-        133,
-        192,
-        24,
-        &format!("{buf_sc} ▾"),
-        ACT_CFG_CYCLE_BUF_SC,
-        false,
-    );
-
-    draw_text_left(
-        hdc,
-        22,
-        162,
-        185,
-        24,
-        if th {
-            "เปลี่ยนภาษาที่เลือก:"
-        } else {
-            "Switch selected text:"
-        },
-        RGB(20, 24, 32),
-    );
-    let sel_sc = state.draft.switch_select_shortcut.clone();
-    draw_button(
-        hdc,
-        state,
-        212,
-        161,
-        192,
-        24,
-        &format!("{sel_sc} ▾"),
-        ACT_CFG_CYCLE_SEL_SC,
-        false,
-    );
-
-    draw_text_left(
-        hdc,
-        22,
-        190,
-        185,
-        24,
-        if th {
-            "ภาษาของโปรแกรม:"
-        } else {
-            "UI Language:"
-        },
-        RGB(20, 24, 32),
-    );
-    draw_button(
-        hdc,
-        state,
-        212,
-        189,
-        192,
-        24,
-        if th { "ไทย (Thai) ▾" } else { "English ▾" },
-        ACT_CFG_CYCLE_UI_LANG,
-        false,
-    );
-
-    if let Some(msg) = &state.status_banner {
-        draw_text_left(hdc, 14, 224, w - 28, 20, msg, RGB(14, 125, 85));
-    }
-
-    draw_button(
-        hdc,
-        state,
-        12,
-        252,
-        110,
-        28,
-        if th {
-            "คืนค่าเริ่มต้น"
-        } else {
-            "Reset Default"
-        },
-        ACT_CFG_RESET,
-        false,
-    );
-    draw_button(
-        hdc,
-        state,
-        w - 266,
-        252,
-        80,
-        28,
-        if th { "ตกลง" } else { "OK" },
-        ACT_CFG_SAVE_OK,
-        true,
-    );
-    draw_button(
-        hdc,
-        state,
-        w - 180,
-        252,
-        80,
-        28,
-        if th { "ยกเลิก" } else { "Cancel" },
-        ACT_CLOSE_DIALOG,
-        false,
-    );
-    draw_button(
-        hdc,
-        state,
-        w - 94,
-        252,
-        80,
-        28,
-        if th { "นำไปใช้" } else { "Apply" },
-        ACT_CFG_APPLY,
-        false,
-    );
-}
-
-unsafe fn show_dropdown_popup(
-    hwnd: HWND,
-    client_x: i32,
-    client_y: i32,
-    items: &[&str],
-    selected_idx: usize,
-) -> Option<usize> {
-    let hmenu = CreatePopupMenu();
-    if hmenu.is_null() {
-        return None;
-    }
-    for (i, &label) in items.iter().enumerate() {
-        let flags = MF_STRING | if i == selected_idx { MF_CHECKED } else { MF_UNCHECKED };
-        AppendMenuW(hmenu, flags, i + 1, to_wstring(label).as_ptr());
-    }
-    let mut pt = POINT {
-        x: client_x,
-        y: client_y,
-    };
-    ClientToScreen(hwnd, &mut pt);
-    let cmd = TrackPopupMenu(
-        hmenu,
-        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        null_mut(),
-    );
-    DestroyMenu(hmenu);
-    if cmd > 0 {
-        Some((cmd - 1) as usize)
-    } else {
-        None
-    }
-}
-
-unsafe fn handle_dialog_action_safe(hwnd: HWND, action_id: u32) {
-    if matches!(
-        action_id,
-        ACT_CFG_CYCLE_BUF_SC | ACT_CFG_CYCLE_SEL_SC | ACT_CFG_CYCLE_UI_LANG
-    ) {
-        let cur_vals = {
-            GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                g.as_ref().and_then(|arc| {
-                    arc.lock().ok().map(|st| {
-                        (
-                            st.draft.switch_buffer_shortcut.clone(),
-                            st.draft.switch_select_shortcut.clone(),
-                            st.draft.thai_ui,
-                        )
-                    })
-                })
-            })
-        };
-
-        let Some((cur_buf, cur_sel, cur_th)) = cur_vals else {
-            return;
-        };
-
-        match action_id {
-            ACT_CFG_CYCLE_BUF_SC => {
-                let choices = ["Shift + Backspace", "Ctrl + Backspace", "Pause"];
-                let sel = choices.iter().position(|&s| s == cur_buf).unwrap_or(0);
-                if let Some(chosen) = show_dropdown_popup(hwnd, 212, 157, &choices, sel) {
-                    if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                        if let Some(arc) = guard.as_ref() {
-                            if let Ok(mut st) = arc.lock() {
-                                st.draft.switch_buffer_shortcut = choices[chosen].to_string();
-                                st.status_banner = None;
-                            }
-                        }
-                    }
-                    InvalidateRect(hwnd, null_mut(), 1);
-                }
-            }
-            ACT_CFG_CYCLE_SEL_SC => {
-                let choices = ["Shift + Caps Lock", "Scroll Lock"];
-                let sel = choices.iter().position(|&s| s == cur_sel).unwrap_or(0);
-                if let Some(chosen) = show_dropdown_popup(hwnd, 212, 185, &choices, sel) {
-                    if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                        if let Some(arc) = guard.as_ref() {
-                            if let Ok(mut st) = arc.lock() {
-                                st.draft.switch_select_shortcut = choices[chosen].to_string();
-                                st.status_banner = None;
-                            }
-                        }
-                    }
-                    InvalidateRect(hwnd, null_mut(), 1);
-                }
-            }
-            ACT_CFG_CYCLE_UI_LANG => {
-                let choices = ["ไทย (Thai)", "English"];
-                let sel = if cur_th { 0 } else { 1 };
-                if let Some(chosen) = show_dropdown_popup(hwnd, 212, 213, &choices, sel) {
-                    if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                        if let Some(arc) = guard.as_ref() {
-                            if let Ok(mut st) = arc.lock() {
-                                st.draft.thai_ui = chosen == 0;
-                                st.status_banner = None;
-                            }
-                        }
-                    }
-                    InvalidateRect(hwnd, null_mut(), 1);
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-
-    enum PostAction {
-        None,
-        Repaint,
-        CloseDialog,
-        UpdateTrayAndTitle(CorrectionMode, &'static str, bool),
-        Quit,
-    }
-
-    let post = {
-        let arc_opt = GLOBAL_APP_STATE
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned());
-        let Some(arc) = arc_opt else { return };
-        let Ok(mut st) = arc.lock() else { return };
-
-        match action_id {
-            ACT_CLOSE_DIALOG => {
-                st.draft = ConfigDraft::from_engine(&st.engine);
-                st.status_banner = None;
-                PostAction::CloseDialog
-            }
-            ACT_INST_EXIT => PostAction::Quit,
-            ACT_INST_NEXT => {
-                if st.inst_step < 1 {
-                    st.inst_step += 1;
-                    st.status_banner = None;
-                }
-                PostAction::Repaint
-            }
-            ACT_INST_BACK => {
-                if st.inst_step == 1 {
-                    st.inst_step = 0;
-                    st.status_banner = None;
-                }
-                PostAction::Repaint
-            }
-            ACT_INST_TOGGLE_DESKTOP => {
-                st.inst_desktop_shortcut = !st.inst_desktop_shortcut;
-                PostAction::Repaint
-            }
-            ACT_INST_TOGGLE_AUTOSTART => {
-                st.inst_autostart = !st.inst_autostart;
-                PostAction::Repaint
-            }
-            ACT_INST_TOGGLE_LAUNCH => {
-                st.inst_launch_now = !st.inst_launch_now;
-                PostAction::Repaint
-            }
-            ACT_INST_RUN_NOW => {
-                match perform_self_install_custom(
-                    st.inst_desktop_shortcut,
-                    st.inst_autostart,
-                    st.inst_launch_now,
-                ) {
-                    Ok(_) => {
-                        st.inst_step = 2;
-                        st.status_banner = None;
-                    }
-                    Err(e) => {
-                        st.status_banner = Some(format!("เกิดข้อผิดพลาด: {e}"));
-                    }
-                }
-                PostAction::Repaint
-            }
-            ACT_CFG_TOGGLE_LEARN => {
-                st.draft.learn_new_word = !st.draft.learn_new_word;
-                st.status_banner = None;
-                PostAction::Repaint
-            }
-            ACT_CFG_TOGGLE_POPUP => {
-                st.draft.show_popup = !st.draft.show_popup;
-                st.status_banner = None;
-                PostAction::Repaint
-            }
-            ACT_CFG_RESET => {
-                st.draft = ConfigDraft::defaults();
-                st.status_banner = Some(if st.draft.thai_ui {
-                    "↺ คืนค่าเริ่มต้นแล้ว (กด ตกลง หรือ นำไปใช้ เพื่อบันทึก)".to_string()
-                } else {
-                    "↺ Reset to defaults (click OK or Apply to save)".to_string()
-                });
-                PostAction::Repaint
-            }
-            ACT_CFG_APPLY => {
-                let d = st.draft.clone();
-                d.apply_to_engine(&mut st.engine);
-                let _ = st.engine.save_all_user_settings();
-                st.status_banner = Some(if st.engine.thai_ui {
-                    "✓ บันทึกการตั้งค่าเรียบร้อยแล้ว".to_string()
-                } else {
-                    "✓ Settings applied and saved.".to_string()
-                });
-                PostAction::UpdateTrayAndTitle(
-                    st.engine.mode,
-                    view_title(),
-                    false,
-                )
-            }
-            ACT_CFG_SAVE_OK => {
-                let d = st.draft.clone();
-                d.apply_to_engine(&mut st.engine);
-                let _ = st.engine.save_all_user_settings();
-                st.status_banner = None;
-                PostAction::UpdateTrayAndTitle(
-                    st.engine.mode,
-                    view_title(),
-                    true,
-                )
-            }
-            _ => PostAction::None,
-        }
-    };
-
-    match post {
-        PostAction::None => {}
-        PostAction::Repaint => {
-            InvalidateRect(hwnd, null_mut(), 1);
-        }
-        PostAction::CloseDialog => close_dialog_to_tray_safe(hwnd),
-        PostAction::UpdateTrayAndTitle(mode, title, close_after) => {
-            SetWindowTextW(hwnd, to_wstring(title).as_ptr());
-            add_or_update_tray_icon(hwnd, mode, false);
-            if close_after {
-                close_dialog_to_tray_safe(hwnd);
-            } else {
-                InvalidateRect(hwnd, null_mut(), 1);
-            }
-        }
-        PostAction::Quit => {
-            PostQuitMessage(0);
-        }
     }
 }
 
@@ -1721,30 +479,27 @@ unsafe extern "system" fn toast_wnd_proc(
             let (hide, new_alpha) = {
                 let mut h_flag = true;
                 let mut alpha_opt = None;
-                if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                    if let Some(arc) = guard.as_ref() {
-                        if let Ok(mut st) = arc.lock() {
-                            if let Some(notif) = &mut st.engine.notification {
-                                if notif.remaining_ms > 0.0 {
-                                    notif.remaining_ms -= 80.0;
+                if let Some(arc) = GLOBAL_APP_STATE.get() {
+                    if let Ok(mut st) = arc.lock() {
+                        if let Some(notif) = &mut st.engine.notification {
+                            if notif.remaining_ms > 0.0 {
+                                notif.remaining_ms -= 80.0;
+                                h_flag = false;
+                            } else {
+                                notif.opacity -= 0.08;
+                                if notif.opacity > 0.08 {
+                                    alpha_opt = Some((notif.opacity * 255.0) as u8);
                                     h_flag = false;
-                                } else {
-                                    notif.opacity -= 0.08;
-                                    if notif.opacity > 0.08 {
-                                        alpha_opt = Some((notif.opacity * 255.0) as u8);
-                                        h_flag = false;
-                                    }
                                 }
                             }
-                            if h_flag {
-                                st.engine.notification = None;
-                            }
+                        }
+                        if h_flag {
+                            st.engine.notification = None;
                         }
                     }
                 }
                 (h_flag, alpha_opt)
             };
-
             if let Some(a) = new_alpha {
                 SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
             }
@@ -1757,29 +512,21 @@ unsafe extern "system" fn toast_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (l_param & 0xFFFF) as i16 as i32;
             let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
-            let clicked_undo = {
-                let mut u = false;
-                if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                    if let Some(arc) = guard.as_ref() {
-                        if let Ok(mut st) = arc.lock() {
-                            if pt_in_rect((x, y), &st.toast_undo_rect) {
-                                u = true;
-                            } else if pt_in_rect((x, y), &st.toast_mute_rect) {
-                                st.engine.show_popup = false;
-                                st.draft.show_popup = false;
-                                let _ = st.engine.save_all_user_settings();
-                            }
-                        }
+            let mut clicked_undo = false;
+            if let Some(arc) = GLOBAL_APP_STATE.get() {
+                if let Ok(mut st) = arc.lock() {
+                    if pt_in_rect((x, y), &st.toast_undo_rect) {
+                        clicked_undo = true;
+                    } else if pt_in_rect((x, y), &st.toast_mute_rect) {
+                        st.engine.show_popup = false;
+                        let _ = st.engine.save_config_only();
                     }
                 }
-                u
-            };
+            }
             if clicked_undo {
-                if let Ok(guard) = HOOK_SENDER.lock() {
-                    if let Some(tx) = guard.as_ref() {
-                        let fg = GetForegroundWindow() as usize;
-                        let _ = tx.send(HookEvent::SwitchBufferShortcut { hwnd: fg });
-                    }
+                if let Some(tx) = HOOK_TX.get() {
+                    let fg = GetForegroundWindow() as usize;
+                    let _ = tx.send(HookEvent::SwitchBufferShortcut { hwnd: fg });
                 }
             }
             KillTimer(hwnd, TIMER_TOAST_FADE);
@@ -1803,30 +550,26 @@ unsafe extern "system" fn toast_wnd_proc(
             let hf_sm = create_ui_font(12, false);
             let old = SelectObject(hdc, hf_bold as HGDIOBJ);
 
-            let snapshot = {
-                GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                    g.as_ref().and_then(|arc| {
-                        arc.lock().ok().and_then(|mut st| {
-                            st.toast_undo_rect = RECT {
-                                left: 14,
-                                top: 60,
-                                right: 116,
-                                bottom: 82,
-                            };
-                            st.toast_mute_rect = RECT {
-                                left: 124,
-                                top: 60,
-                                right: 238,
-                                bottom: 82,
-                            };
-                            st.engine
-                                .notification
-                                .clone()
-                                .map(|n| (st.engine.thai_ui, st.engine.mode, n))
-                        })
-                    })
+            let snapshot = GLOBAL_APP_STATE.get().and_then(|arc| {
+                arc.lock().ok().and_then(|mut st| {
+                    st.toast_undo_rect = RECT {
+                        left: 14,
+                        top: 60,
+                        right: 116,
+                        bottom: 82,
+                    };
+                    st.toast_mute_rect = RECT {
+                        left: 124,
+                        top: 60,
+                        right: 238,
+                        bottom: 82,
+                    };
+                    st.engine
+                        .notification
+                        .clone()
+                        .map(|n| (st.engine.thai_ui, st.engine.mode, n))
                 })
-            };
+            });
 
             if let Some((th, mode, notif)) = snapshot {
                 draw_keyswitch_badge(hdc, 20, 19, 10, mode);
@@ -1887,20 +630,11 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TRAYICON => {
             let ev = (l_param & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-                let snap = {
-                    GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                        g.as_ref().and_then(|arc| {
-                            arc.lock()
-                                .ok()
-                                .map(|st| (st.engine.thai_ui, st.engine.mode, st.engine.auto_start))
-                        })
-                    })
-                };
-                if let Some((th, mode, auto_start)) = snap {
-                    show_native_tray_popup_menu(hwnd, th, mode, auto_start);
+                if let Some(arc) = GLOBAL_APP_STATE.get() {
+                    if let Ok(st) = arc.lock() {
+                        show_native_tray_popup_menu(hwnd, &st.engine);
+                    }
                 }
-            } else if ev == WM_LBUTTONDBLCLK {
-                open_dialog_view_safe(hwnd, ActiveView::ConfigForm);
             }
             0
         }
@@ -1913,51 +647,85 @@ unsafe extern "system" fn main_wnd_proc(
                         CMD_MODE_OFFLINE => CorrectionMode::Offline,
                         _ => CorrectionMode::Disabled,
                     };
-                    if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                        if let Some(arc) = guard.as_ref() {
-                            if let Ok(mut st) = arc.lock() {
-                                st.engine.mode = new_mode;
-                                let _ = st.engine.save_config_only();
-                            }
+                    if let Some(arc) = GLOBAL_APP_STATE.get() {
+                        if let Ok(mut st) = arc.lock() {
+                            st.engine.mode = new_mode;
+                            let _ = st.engine.save_config_only();
                         }
                     }
                     add_or_update_tray_icon(hwnd, new_mode, false);
                 }
-                CMD_TOGGLE_AUTOSTART => {
-                    let new_as = {
-                        let mut v = true;
-                        if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                            if let Some(arc) = guard.as_ref() {
-                                if let Ok(mut st) = arc.lock() {
-                                    st.engine.auto_start = !st.engine.auto_start;
-                                    v = st.engine.auto_start;
-                                }
-                            }
+                CMD_TOGGLE_SMART_CAPS => {
+                    if let Some(arc) = GLOBAL_APP_STATE.get() {
+                        if let Ok(mut st) = arc.lock() {
+                            st.engine.smart_caps_lock = !st.engine.smart_caps_lock;
+                            sync_engine_atomics(&st.engine);
+                            let _ = st.engine.save_config_only();
                         }
-                        v
-                    };
+                    }
+                }
+                CMD_TOGGLE_POPUP => {
+                    if let Some(arc) = GLOBAL_APP_STATE.get() {
+                        if let Ok(mut st) = arc.lock() {
+                            st.engine.show_popup = !st.engine.show_popup;
+                            let _ = st.engine.save_config_only();
+                        }
+                    }
+                }
+                CMD_TOGGLE_LEARN => {
+                    if let Some(arc) = GLOBAL_APP_STATE.get() {
+                        if let Ok(mut st) = arc.lock() {
+                            st.engine.learn_new_word = !st.engine.learn_new_word;
+                            let _ = st.engine.save_config_only();
+                        }
+                    }
+                }
+                CMD_TOGGLE_AUTOSTART => {
+                    let mut new_as = true;
+                    if let Some(arc) = GLOBAL_APP_STATE.get() {
+                        if let Ok(mut st) = arc.lock() {
+                            st.engine.auto_start = !st.engine.auto_start;
+                            new_as = st.engine.auto_start;
+                        }
+                    }
                     apply_windows_autostart_registry(new_as);
                 }
                 CMD_TOGGLE_UI_LANG => {
-                    let snap = {
-                        GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                            g.as_ref().and_then(|arc| {
-                                arc.lock().ok().map(|mut st| {
-                                    st.engine.thai_ui = !st.engine.thai_ui;
-                                    st.draft.thai_ui = st.engine.thai_ui;
-                                    let _ = st.engine.save_config_only();
-                                    (st.engine.mode, view_title())
-                                })
-                            })
-                        })
-                    };
-                    if let Some((mode, title)) = snap {
-                        add_or_update_tray_icon(hwnd, mode, false);
-                        SetWindowTextW(hwnd, to_wstring(title).as_ptr());
-                        InvalidateRect(hwnd, null_mut(), 1);
+                    if let Some(arc) = GLOBAL_APP_STATE.get() {
+                        if let Ok(mut st) = arc.lock() {
+                            st.engine.thai_ui = !st.engine.thai_ui;
+                            let mode = st.engine.mode;
+                            let _ = st.engine.save_config_only();
+                            add_or_update_tray_icon(hwnd, mode, false);
+                        }
                     }
                 }
-                CMD_OPEN_CONFIG => open_dialog_view_safe(hwnd, ActiveView::ConfigForm),
+                CMD_SHOW_STATUS => {
+                    let snap = GLOBAL_APP_STATE.get().and_then(|arc| {
+                        arc.lock().ok().map(|mut st| {
+                            let mode_label = st.engine.mode.label(st.engine.thai_ui);
+                            let msg_txt = if st.engine.thai_ui {
+                                format!("กำลังทำงาน ({mode_label})")
+                            } else {
+                                format!("Running ({mode_label})")
+                            };
+                            st.engine.notification = Some(NotificationBanner {
+                                kind: NotificationKind::ManualCorrection,
+                                message: msg_txt,
+                                opacity: 0.94,
+                                remaining_ms: 2000.0,
+                            });
+                            st.engine.mode
+                        })
+                    });
+                    if let Some(mode) = snap {
+                        add_or_update_tray_icon(hwnd, mode, false);
+                        let t_hwnd = TOAST_HWND_ATOM.load(Ordering::Acquire);
+                        if t_hwnd != 0 {
+                            show_toast_notification(t_hwnd as HWND, 0.94);
+                        }
+                    }
+                }
                 CMD_EXIT => {
                     remove_tray_icon(hwnd);
                     PostQuitMessage(0);
@@ -1966,134 +734,32 @@ unsafe extern "system" fn main_wnd_proc(
             }
             0
         }
-        WM_CLOSE => {
-            close_dialog_to_tray_safe(hwnd);
-            0
-        }
         WM_ENGINE_NOTIFY => {
-            let snap = {
-                GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                    g.as_ref().and_then(|arc| {
-                        arc.lock().ok().map(|st| {
-                            (
-                                st.engine.mode,
-                                st.engine.notification.as_ref().map(|n| n.opacity),
-                            )
-                        })
-                    })
+            let snap = GLOBAL_APP_STATE.get().and_then(|arc| {
+                arc.lock().ok().map(|st| {
+                    (
+                        st.engine.mode,
+                        st.engine.notification.as_ref().map(|n| n.opacity),
+                    )
                 })
-            };
+            });
             if let Some((mode, opacity_opt)) = snap {
                 add_or_update_tray_icon(hwnd, mode, false);
                 if let Some(op) = opacity_opt {
-                    if let Ok(t_slot) = TOAST_HWND.lock() {
-                        if *t_slot != 0 {
-                            show_toast_notification(*t_slot as HWND, op);
-                        }
+                    let t_hwnd = TOAST_HWND_ATOM.load(Ordering::Acquire);
+                    if t_hwnd != 0 {
+                        show_toast_notification(t_hwnd as HWND, op);
                     }
                 }
             }
-            0
-        }
-        WM_MOUSEMOVE => {
-            let x = (l_param & 0xFFFF) as i16 as i32;
-            let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
-            let changed = {
-                let mut ch = false;
-                if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                    if let Some(arc) = guard.as_ref() {
-                        if let Ok(mut st) = arc.lock() {
-                            if st.hover_pos != (x, y) {
-                                st.hover_pos = (x, y);
-                                ch = true;
-                            }
-                        }
-                    }
-                }
-                ch
-            };
-            if changed {
-                InvalidateRect(hwnd, null_mut(), 0);
-            }
-            0
-        }
-        WM_LBUTTONDOWN => {
-            let x = (l_param & 0xFFFF) as i16 as i32;
-            let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
-            let hit_action = {
-                let mut hit = None;
-                if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                    if let Some(arc) = guard.as_ref() {
-                        if let Ok(st) = arc.lock() {
-                            for reg in &st.regions {
-                                if pt_in_rect((x, y), &reg.rect) {
-                                    hit = Some(reg.action_id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                hit
-            };
-            if let Some(act) = hit_action {
-                handle_dialog_action_safe(hwnd, act);
-            }
-            0
-        }
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if let Ok(guard) = GLOBAL_APP_STATE.lock() {
-                if let Some(arc) = guard.as_ref() {
-                    if let Ok(mut st) = arc.lock() {
-                        let w = st.win_w;
-                        let h = st.win_h;
-                        let mem_dc = CreateCompatibleDC(hdc);
-                        let mut bmi: BITMAPINFO = std::mem::zeroed();
-                        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                        bmi.bmiHeader.biWidth = w;
-                        bmi.bmiHeader.biHeight = -h;
-                        bmi.bmiHeader.biPlanes = 1;
-                        bmi.bmiHeader.biBitCount = 32;
-                        bmi.bmiHeader.biCompression = BI_RGB;
-                        let mut bits: *mut winapi::ctypes::c_void = null_mut();
-                        let h_bm = CreateDIBSection(
-                            hdc,
-                            &bmi,
-                            DIB_RGB_COLORS,
-                            &mut bits,
-                            null_mut(),
-                            0,
-                        );
-                        let old_bm = SelectObject(mem_dc, h_bm as HGDIOBJ);
-
-                        render_ui_to_dc(mem_dc, &mut st);
-                        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-
-                        SelectObject(mem_dc, old_bm);
-                        DeleteObject(h_bm as HGDIOBJ);
-                        DeleteDC(mem_dc);
-                    }
-                }
-            }
-            EndPaint(hwnd, &ps);
             0
         }
         WM_TIMER if w_param == TIMER_TRAY_RETRY => {
-            let snap = {
-                GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                    g.as_ref().and_then(|arc| {
-                        arc.lock()
-                            .ok()
-                            .map(|st| (st.engine.mode, st.is_installer_process))
-                    })
-                })
-            };
-            if let Some((mode, is_inst)) = snap {
-                if is_inst || add_or_update_tray_icon(hwnd, mode, true) {
-                    KillTimer(hwnd, TIMER_TRAY_RETRY);
+            if let Some(arc) = GLOBAL_APP_STATE.get() {
+                if let Ok(st) = arc.lock() {
+                    if add_or_update_tray_icon(hwnd, st.engine.mode, true) {
+                        KillTimer(hwnd, TIMER_TRAY_RETRY);
+                    }
                 }
             }
             0
@@ -2107,15 +773,11 @@ unsafe extern "system" fn main_wnd_proc(
         _ => {
             let tbc = WM_TASKBARCREATED.load(Ordering::Relaxed);
             if tbc != 0 && msg == tbc {
-                let snap = {
-                    GLOBAL_APP_STATE.lock().ok().and_then(|g| {
-                        g.as_ref()
-                            .and_then(|arc| arc.lock().ok().map(|st| (st.engine.mode, st.is_installer_process)))
-                    })
-                };
-                if let Some((mode, is_inst)) = snap {
-                    if !is_inst && !add_or_update_tray_icon(hwnd, mode, true) {
-                        SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
+                if let Some(arc) = GLOBAL_APP_STATE.get() {
+                    if let Ok(st) = arc.lock() {
+                        if !add_or_update_tray_icon(hwnd, st.engine.mode, true) {
+                            SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
+                        }
                     }
                 }
                 return 0;
@@ -2185,8 +847,7 @@ unsafe fn detect_window_input_language(hwnd: HWND) -> Language {
         0
     };
     let hkl = GetKeyboardLayout(tid);
-    let lang_id = (hkl as usize) & 0xFFFF;
-    let primary_lang = lang_id & 0x3FF;
+    let primary_lang = ((hkl as usize) & 0xFFFF) & 0x3FF;
     if primary_lang == 0x1E {
         Language::Thai
     } else {
@@ -2234,7 +895,26 @@ fn read_windows_lang_hotkey() -> u8 {
     })
 }
 
+unsafe fn release_caps_lock_if_on() {
+    if !SMART_CAPS_ENABLED.load(Ordering::Relaxed) || (GetKeyState(VK_CAPITAL) & 1) == 0 {
+        return;
+    }
+    let scan = MapVirtualKeyW(VK_CAPITAL as u32, 0) as u16;
+    let mut inputs: [INPUT; 2] = std::mem::zeroed();
+    inputs[0].type_ = INPUT_KEYBOARD;
+    inputs[0].u.ki_mut().wVk = VK_CAPITAL as u16;
+    inputs[0].u.ki_mut().wScan = scan;
+    inputs[1].type_ = INPUT_KEYBOARD;
+    inputs[1].u.ki_mut().wVk = VK_CAPITAL as u16;
+    inputs[1].u.ki_mut().wScan = scan;
+    inputs[1].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs.as_mut_ptr(), std::mem::size_of::<INPUT>() as i32);
+}
+
 unsafe fn switch_windows_input_language(hwnd: HWND, target_lang: Language) {
+    if target_lang == Language::Thai {
+        release_caps_lock_if_on();
+    }
     if detect_window_input_language(hwnd) == target_lang {
         return;
     }
@@ -2248,107 +928,106 @@ unsafe fn switch_windows_input_language(hwnd: HWND, target_lang: Language) {
     if !hwnd.is_null() && hwnd != focus {
         PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, target_hkl);
     }
-    for _ in 0..8 {
-        std::thread::sleep(std::time::Duration::from_millis(8));
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(4));
         if detect_window_input_language(hwnd) == target_lang {
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            if target_lang == Language::Thai {
+                release_caps_lock_if_on();
+            }
             return;
         }
     }
 
     let hotkey = read_windows_lang_hotkey();
-    let mut toggle_inputs: Vec<INPUT> = Vec::with_capacity(4);
-    match hotkey {
-        4 => {
-            let mut d: INPUT = std::mem::zeroed();
-            d.type_ = INPUT_KEYBOARD;
-            d.u.ki_mut().wVk = VK_OEM_3 as u16;
-            toggle_inputs.push(d);
-            let mut u: INPUT = std::mem::zeroed();
-            u.type_ = INPUT_KEYBOARD;
-            u.u.ki_mut().wVk = VK_OEM_3 as u16;
-            u.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-            toggle_inputs.push(u);
+    let seq: &[(i32, bool)] = match hotkey {
+        4 => &[(VK_OEM_3, false), (VK_OEM_3, true)],
+        1 => &[
+            (VK_LMENU, false),
+            (VK_LSHIFT, false),
+            (VK_LSHIFT, true),
+            (VK_LMENU, true),
+        ],
+        2 => &[
+            (VK_LCONTROL, false),
+            (VK_LSHIFT, false),
+            (VK_LSHIFT, true),
+            (VK_LCONTROL, true),
+        ],
+        _ => &[
+            (VK_LWIN, false),
+            (VK_SPACE, false),
+            (VK_SPACE, true),
+            (VK_LWIN, true),
+        ],
+    };
+    let mut toggle_inputs: Vec<INPUT> = Vec::with_capacity(seq.len());
+    for &(vk, up) in seq {
+        let mut inp: INPUT = std::mem::zeroed();
+        inp.type_ = INPUT_KEYBOARD;
+        inp.u.ki_mut().wVk = vk as u16;
+        if up {
+            inp.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
         }
-        1 => {
-            for (vk, up) in [
-                (VK_LMENU, false),
-                (VK_LSHIFT, false),
-                (VK_LSHIFT, true),
-                (VK_LMENU, true),
-            ] {
-                let mut inp: INPUT = std::mem::zeroed();
-                inp.type_ = INPUT_KEYBOARD;
-                inp.u.ki_mut().wVk = vk as u16;
-                if up {
-                    inp.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-                }
-                toggle_inputs.push(inp);
-            }
-        }
-        2 => {
-            for (vk, up) in [
-                (VK_LCONTROL, false),
-                (VK_LSHIFT, false),
-                (VK_LSHIFT, true),
-                (VK_LCONTROL, true),
-            ] {
-                let mut inp: INPUT = std::mem::zeroed();
-                inp.type_ = INPUT_KEYBOARD;
-                inp.u.ki_mut().wVk = vk as u16;
-                if up {
-                    inp.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-                }
-                toggle_inputs.push(inp);
-            }
-        }
-        _ => {
-            for (vk, up) in [
-                (VK_LWIN, false),
-                (VK_SPACE, false),
-                (VK_SPACE, true),
-                (VK_LWIN, true),
-            ] {
-                let mut inp: INPUT = std::mem::zeroed();
-                inp.type_ = INPUT_KEYBOARD;
-                inp.u.ki_mut().wVk = vk as u16;
-                if up {
-                    inp.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-                }
-                toggle_inputs.push(inp);
-            }
-        }
+        toggle_inputs.push(inp);
     }
-    if !toggle_inputs.is_empty() {
-        SendInput(
-            toggle_inputs.len() as u32,
-            toggle_inputs.as_mut_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-        for _ in 0..6 {
-            std::thread::sleep(std::time::Duration::from_millis(8));
-            if detect_window_input_language(hwnd) == target_lang {
-                std::thread::sleep(std::time::Duration::from_millis(8));
-                return;
+    SendInput(
+        toggle_inputs.len() as u32,
+        toggle_inputs.as_mut_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        if detect_window_input_language(hwnd) == target_lang {
+            if target_lang == Language::Thai {
+                release_caps_lock_if_on();
             }
+            return;
         }
     }
 }
 
-unsafe fn send_vk_key(vk: u16) {
+unsafe fn send_vk_key(vk: u16, hold_ms: u64) {
     let scan = MapVirtualKeyW(vk as u32, 0) as u16;
     let mut down: INPUT = std::mem::zeroed();
     down.type_ = INPUT_KEYBOARD;
     down.u.ki_mut().wVk = vk;
     down.u.ki_mut().wScan = scan;
     SendInput(1, &mut down, std::mem::size_of::<INPUT>() as i32);
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    if hold_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    }
     let mut up: INPUT = std::mem::zeroed();
     up.type_ = INPUT_KEYBOARD;
     up.u.ki_mut().wVk = vk;
     up.u.ki_mut().wScan = scan;
     up.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
     SendInput(1, &mut up, std::mem::size_of::<INPUT>() as i32);
+}
+
+unsafe fn send_vk_backspaces_batched(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let scan = MapVirtualKeyW(VK_BACK as u32, 0) as u16;
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(count * 2);
+    for _ in 0..count {
+        let mut down: INPUT = std::mem::zeroed();
+        down.type_ = INPUT_KEYBOARD;
+        down.u.ki_mut().wVk = VK_BACK as u16;
+        down.u.ki_mut().wScan = scan;
+        inputs.push(down);
+        let mut up: INPUT = std::mem::zeroed();
+        up.type_ = INPUT_KEYBOARD;
+        up.u.ki_mut().wVk = VK_BACK as u16;
+        up.u.ki_mut().wScan = scan;
+        up.u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
+        inputs.push(up);
+    }
+    SendInput(
+        inputs.len() as u32,
+        inputs.as_mut_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
 }
 
 unsafe fn send_unicode_text(text: &str) {
@@ -2369,13 +1048,11 @@ unsafe fn send_unicode_text(text: &str) {
         up.u.ki_mut().dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
         text_inputs.push(up);
     }
-    if !text_inputs.is_empty() {
-        SendInput(
-            text_inputs.len() as u32,
-            text_inputs.as_mut_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-    }
+    SendInput(
+        text_inputs.len() as u32,
+        text_inputs.as_mut_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
 }
 
 unsafe fn replay_deferred_items(
@@ -2415,14 +1092,14 @@ unsafe fn replay_deferred_items(
                     '\t' => VK_TAB as u16,
                     _ => VK_SPACE as u16,
                 };
-                send_vk_key(vk);
+                send_vk_key(vk, 1);
             }
             DeferredKey::Backspace => {
                 if !pending_text.is_empty() {
                     send_unicode_text(&pending_text);
                     pending_text.clear();
                 }
-                send_vk_key(VK_BACK as u16);
+                send_vk_key(VK_BACK as u16, 1);
             }
         }
         fed_count += 1;
@@ -2446,8 +1123,25 @@ unsafe fn replay_deferred_items(
             }
         }
     }
-
     all_same_window
+}
+
+unsafe fn drain_and_replay_aborted(worker_state: &Arc<Mutex<AppUiState>>) {
+    let leftover = if let Ok(mut q) = DEFERRED_KEYS.lock() {
+        let v = std::mem::take(&mut *q);
+        IS_INJECTING.store(false, Ordering::SeqCst);
+        DEFER_ACTIVE.store(false, Ordering::SeqCst);
+        v
+    } else {
+        IS_INJECTING.store(false, Ordering::SeqCst);
+        DEFER_ACTIVE.store(false, Ordering::SeqCst);
+        Vec::new()
+    };
+    if !leftover.is_empty() {
+        let curr_fg = GetForegroundWindow();
+        let curr_lang = detect_window_input_language(curr_fg);
+        replay_deferred_items(&leftover, curr_lang, curr_fg as usize, worker_state);
+    }
 }
 
 unsafe fn execute_os_replacement(
@@ -2456,8 +1150,10 @@ unsafe fn execute_os_replacement(
     rx: &mpsc::Receiver<HookEvent>,
     worker_state: &Arc<Mutex<AppUiState>>,
     expected_hwnd: usize,
+    proc_name: &str,
     extra_backspaces: usize,
 ) -> Option<Language> {
+    let chromium = is_chromium_proc(proc_name);
     DEFER_ABORTED.store(false, Ordering::SeqCst);
     if let Ok(mut q) = DEFERRED_KEYS.lock() {
         q.clear();
@@ -2466,7 +1162,7 @@ unsafe fn execute_os_replacement(
     DEFER_ACTIVE.store(true, Ordering::SeqCst);
     let _guard = InjectionGuard;
 
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::thread::sleep(std::time::Duration::from_millis(if chromium { 18 } else { 10 }));
 
     let mut leaked: Vec<DeferredKey> = Vec::new();
     let mut aborted = DEFER_ABORTED.load(Ordering::Acquire);
@@ -2486,10 +1182,9 @@ unsafe fn execute_os_replacement(
                     leaked.push(DeferredKey::Boundary(ch));
                 }
             }
-            HookEvent::Backspace => {
-                leaked.push(DeferredKey::Backspace);
-            }
+            HookEvent::Backspace => leaked.push(DeferredKey::Backspace),
             HookEvent::ClearBuffer
+            | HookEvent::CheckCapsOnSwitch { .. }
             | HookEvent::SwitchBufferShortcut { .. }
             | HookEvent::SwitchSelectedShortcut { .. } => {
                 aborted = true;
@@ -2511,21 +1206,7 @@ unsafe fn execute_os_replacement(
         if let Ok(mut st) = worker_state.lock() {
             st.engine.reset_all_buffers();
         }
-        let drained_abort = if let Ok(mut q) = DEFERRED_KEYS.lock() {
-            let v = std::mem::take(&mut *q);
-            IS_INJECTING.store(false, Ordering::SeqCst);
-            DEFER_ACTIVE.store(false, Ordering::SeqCst);
-            v
-        } else {
-            IS_INJECTING.store(false, Ordering::SeqCst);
-            DEFER_ACTIVE.store(false, Ordering::SeqCst);
-            Vec::new()
-        };
-        if !drained_abort.is_empty() {
-            let curr_fg = GetForegroundWindow();
-            let curr_lang = detect_window_input_language(curr_fg);
-            replay_deferred_items(&drained_abort, curr_lang, curr_fg as usize, worker_state);
-        }
+        drain_and_replay_aborted(worker_state);
         return None;
     }
 
@@ -2553,22 +1234,28 @@ unsafe fn execute_os_replacement(
             mod_inputs.as_mut_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         );
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
+
     let os_backspaces = plan.backspaces + extra_backspaces;
-    for i in 0..os_backspaces {
-        send_vk_key(VK_BACK as u16);
-        if i + 1 < os_backspaces {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    if chromium {
+        for i in 0..os_backspaces {
+            send_vk_key(VK_BACK as u16, 1);
+            if i + 1 < os_backspaces {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
-    }
-    if os_backspaces > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        if os_backspaces > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    } else if os_backspaces > 0 {
+        send_vk_backspaces_batched(os_backspaces);
+        std::thread::sleep(std::time::Duration::from_millis(3));
     }
 
     switch_windows_input_language(hwnd, rep.target_lang);
     send_unicode_text(&plan.base_text);
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    std::thread::sleep(std::time::Duration::from_millis(if chromium { 4 } else { 2 }));
 
     if !plan.replay_keys.is_empty() {
         let replay_pairs: Vec<(DeferredKey, usize)> = plan
@@ -2581,25 +1268,11 @@ unsafe fn execute_os_replacement(
 
     for pass in 0..16 {
         if pass > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(6));
+            std::thread::sleep(std::time::Duration::from_millis(4));
         }
         if DEFER_ABORTED.load(Ordering::Acquire) || (GetForegroundWindow() as usize) != expected_hwnd
         {
-            let leftover = if let Ok(mut q) = DEFERRED_KEYS.lock() {
-                let v = std::mem::take(&mut *q);
-                IS_INJECTING.store(false, Ordering::SeqCst);
-                DEFER_ACTIVE.store(false, Ordering::SeqCst);
-                v
-            } else {
-                IS_INJECTING.store(false, Ordering::SeqCst);
-                DEFER_ACTIVE.store(false, Ordering::SeqCst);
-                Vec::new()
-            };
-            if !leftover.is_empty() {
-                let curr_fg = GetForegroundWindow();
-                let curr_lang = detect_window_input_language(curr_fg);
-                replay_deferred_items(&leftover, curr_lang, curr_fg as usize, worker_state);
-            }
+            drain_and_replay_aborted(worker_state);
             break;
         }
         let batch = if let Ok(mut q) = DEFERRED_KEYS.lock() {
@@ -2618,14 +1291,6 @@ unsafe fn execute_os_replacement(
             break;
         };
         if !replay_deferred_items(&batch, rep.target_lang, expected_hwnd, worker_state) {
-            if let Ok(mut q) = DEFERRED_KEYS.lock() {
-                q.clear();
-                IS_INJECTING.store(false, Ordering::SeqCst);
-                DEFER_ACTIVE.store(false, Ordering::SeqCst);
-            }
-            break;
-        }
-        if pass == 15 {
             break;
         }
     }
@@ -2634,27 +1299,27 @@ unsafe fn execute_os_replacement(
 }
 
 unsafe fn set_clipboard_unicode_text(text: &str) -> bool {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let byte_len = wide.len() * 2;
-    let h_mem = winapi::um::winbase::GlobalAlloc(winapi::um::winbase::GMEM_MOVEABLE, byte_len);
+    if OpenClipboard(null_mut()) == 0 {
+        return false;
+    }
+    EmptyClipboard();
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * 2;
+    let h_mem = winapi::um::winbase::GlobalAlloc(0x0002, byte_len);
     if h_mem.is_null() {
+        CloseClipboard();
         return false;
     }
     let ptr = winapi::um::winbase::GlobalLock(h_mem) as *mut u16;
-    if ptr.is_null() {
-        winapi::um::winbase::GlobalFree(h_mem);
-        return false;
-    }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-    winapi::um::winbase::GlobalUnlock(h_mem);
-
-    if OpenClipboard(null_mut()) != 0 {
-        EmptyClipboard();
+    if !ptr.is_null() {
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+        winapi::um::winbase::GlobalUnlock(h_mem);
         SetClipboardData(CF_UNICODETEXT, h_mem);
         CloseClipboard();
         true
     } else {
         winapi::um::winbase::GlobalFree(h_mem);
+        CloseClipboard();
         false
     }
 }
@@ -2692,26 +1357,22 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
     let seq_before = GetClipboardSequenceNumber();
 
     let mut copy_inputs: [INPUT; 7] = std::mem::zeroed();
-    copy_inputs[0].type_ = INPUT_KEYBOARD;
-    copy_inputs[0].u.ki_mut().wVk = VK_LSHIFT as u16;
-    copy_inputs[0].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-    copy_inputs[1].type_ = INPUT_KEYBOARD;
-    copy_inputs[1].u.ki_mut().wVk = VK_RSHIFT as u16;
-    copy_inputs[1].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-    copy_inputs[2].type_ = INPUT_KEYBOARD;
-    copy_inputs[2].u.ki_mut().wVk = VK_SHIFT as u16;
-    copy_inputs[2].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-    copy_inputs[3].type_ = INPUT_KEYBOARD;
-    copy_inputs[3].u.ki_mut().wVk = VK_CONTROL as u16;
-    copy_inputs[4].type_ = INPUT_KEYBOARD;
-    copy_inputs[4].u.ki_mut().wVk = b'C' as u16;
-    copy_inputs[5].type_ = INPUT_KEYBOARD;
-    copy_inputs[5].u.ki_mut().wVk = b'C' as u16;
-    copy_inputs[5].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-    copy_inputs[6].type_ = INPUT_KEYBOARD;
-    copy_inputs[6].u.ki_mut().wVk = VK_CONTROL as u16;
-    copy_inputs[6].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-
+    let seq = [
+        (VK_LSHIFT as u16, true),
+        (VK_RSHIFT as u16, true),
+        (VK_SHIFT as u16, true),
+        (VK_CONTROL as u16, false),
+        (0x43u16, false),
+        (0x43u16, true),
+        (VK_CONTROL as u16, true),
+    ];
+    for (i, &(vk, up)) in seq.iter().enumerate() {
+        copy_inputs[i].type_ = INPUT_KEYBOARD;
+        copy_inputs[i].u.ki_mut().wVk = vk;
+        if up {
+            copy_inputs[i].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
+        }
+    }
     SendInput(
         copy_inputs.len() as u32,
         copy_inputs.as_mut_ptr(),
@@ -2725,40 +1386,42 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
             copied_ok = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-
     if !copied_ok {
         return;
     }
 
+    let smart_caps = SMART_CAPS_ENABLED.load(Ordering::Relaxed);
     let converted_opt = read_clipboard_unicode_text().map(|orig| {
-        let conv = engine::convert_string_language(&orig);
+        let conv = convert_string_language_smart(&orig, smart_caps);
         (orig, conv)
     });
 
     if let Some((orig, conv)) = converted_opt {
         if set_clipboard_unicode_text(&conv) {
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::thread::sleep(std::time::Duration::from_millis(35));
             let mut paste_inputs: [INPUT; 4] = std::mem::zeroed();
-            paste_inputs[0].type_ = INPUT_KEYBOARD;
-            paste_inputs[0].u.ki_mut().wVk = VK_CONTROL as u16;
-            paste_inputs[1].type_ = INPUT_KEYBOARD;
-            paste_inputs[1].u.ki_mut().wVk = b'V' as u16;
-            paste_inputs[2].type_ = INPUT_KEYBOARD;
-            paste_inputs[2].u.ki_mut().wVk = b'V' as u16;
-            paste_inputs[2].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-            paste_inputs[3].type_ = INPUT_KEYBOARD;
-            paste_inputs[3].u.ki_mut().wVk = VK_CONTROL as u16;
-            paste_inputs[3].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
-
+            let pseq = [
+                (VK_CONTROL as u16, false),
+                (0x56u16, false),
+                (0x56u16, true),
+                (VK_CONTROL as u16, true),
+            ];
+            for (i, &(vk, up)) in pseq.iter().enumerate() {
+                paste_inputs[i].type_ = INPUT_KEYBOARD;
+                paste_inputs[i].u.ki_mut().wVk = vk;
+                if up {
+                    paste_inputs[i].u.ki_mut().dwFlags = KEYEVENTF_KEYUP;
+                }
+            }
             SendInput(
                 paste_inputs.len() as u32,
                 paste_inputs.as_mut_ptr(),
                 std::mem::size_of::<INPUT>() as i32,
             );
 
-            let target_lang = if conv.chars().any(|c| (c as u32) >= 0x0E00 && (c as u32) <= 0x0E7F) {
+            let target_lang = if conv.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c)) {
                 Language::Thai
             } else {
                 Language::English
@@ -2773,29 +1436,49 @@ unsafe fn execute_switch_selected_text(hwnd: HWND, state_arc: &Arc<Mutex<AppUiSt
             if let Ok(mut st) = state_arc.lock() {
                 if st.engine.show_popup {
                     st.engine.notification = Some(NotificationBanner {
-                        kind: engine::NotificationKind::ManualCorrection,
-                        message: format!("{orig} » {conv}"),
+                        kind: NotificationKind::ManualCorrection,
+                        message: format!("{} » {}", orig.trim(), conv.trim()),
                         opacity: 0.92,
                         remaining_ms: 2600.0,
                     });
                 }
+                st.engine.active_language = target_lang;
+                st.engine.reset_all_buffers();
             }
-            if let Ok(m_slot) = MAIN_HWND.lock() {
-                if *m_slot != 0 {
-                    PostMessageW(*m_slot as HWND, WM_ENGINE_NOTIFY, 0, 0);
-                }
+            let m_hwnd = MAIN_HWND_ATOM.load(Ordering::Acquire);
+            if m_hwnd != 0 {
+                PostMessageW(m_hwnd as HWND, WM_ENGINE_NOTIFY, 0, 0);
             }
         }
     }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
 
-    std::thread::sleep(std::time::Duration::from_millis(25));
+unsafe fn dispatch_replacement(
+    fg: HWND,
+    rep: &PendingOsReplacement,
+    rx: &mpsc::Receiver<HookEvent>,
+    worker_state: &Arc<Mutex<AppUiState>>,
+    hwnd: usize,
+    proc_name: &str,
+    is_first_word: bool,
+    last_switch_at: &mut Option<(Instant, Language)>,
+) {
+    let extra_bs = chromium_extra_backspaces(proc_name, is_first_word, rep.backspaces);
+    if let Some(target) =
+        execute_os_replacement(fg, rep, rx, worker_state, hwnd, proc_name, extra_bs)
+    {
+        *last_switch_at = Some((Instant::now(), target));
+        let m_hwnd = MAIN_HWND_ATOM.load(Ordering::Acquire);
+        if m_hwnd != 0 {
+            PostMessageW(m_hwnd as HWND, WM_ENGINE_NOTIFY, 0, 0);
+        }
+    }
 }
 
 fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
     let (tx, rx) = mpsc::channel::<HookEvent>();
-    if let Ok(mut slot) = HOOK_SENDER.lock() {
-        *slot = Some(tx);
-    }
+    let _ = HOOK_TX.set(tx);
 
     let worker_state = Arc::clone(&state_arc);
     std::thread::spawn(move || unsafe {
@@ -2813,11 +1496,15 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         is_first_word_in_field = true;
                     }
                     let os_lang = match last_switch_at {
-                        Some((t, lang)) if hwnd == last_fg && t.elapsed().as_millis() < 60 => {
-                            lang
-                        }
+                        Some((t, lang)) if hwnd == last_fg && t.elapsed().as_millis() < 60 => lang,
                         _ => detect_window_input_language(fg),
                     };
+                    if os_lang == Language::Thai
+                        && SMART_CAPS_ENABLED.load(Ordering::Relaxed)
+                        && (GetKeyState(VK_CAPITAL) & 1) != 0
+                    {
+                        release_caps_lock_if_on();
+                    }
                     let rep_opt = if let Ok(mut st) = worker_state.lock() {
                         if hwnd != last_fg {
                             st.engine.reset_all_buffers();
@@ -2835,26 +1522,16 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         None
                     };
                     if let Some(rep) = rep_opt {
-                        let extra_bs = chromium_extra_backspaces(
-                            &last_proc_name,
-                            is_first_word_in_field,
-                            rep.backspaces,
-                        );
-                        if let Some(target) = execute_os_replacement(
+                        dispatch_replacement(
                             fg,
                             &rep,
                             &rx,
                             &worker_state,
                             hwnd,
-                            extra_bs,
-                        ) {
-                            last_switch_at = Some((Instant::now(), target));
-                            if let Ok(m_slot) = MAIN_HWND.lock() {
-                                if *m_slot != 0 {
-                                    PostMessageW(*m_slot as HWND, WM_ENGINE_NOTIFY, 0, 0);
-                                }
-                            }
-                        }
+                            &last_proc_name,
+                            is_first_word_in_field,
+                            &mut last_switch_at,
+                        );
                     }
                 }
                 HookEvent::Boundary { ch, hwnd } => {
@@ -2877,26 +1554,16 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         None
                     };
                     if let Some(rep) = rep_opt {
-                        let extra_bs = chromium_extra_backspaces(
-                            &last_proc_name,
-                            is_first_word_in_field,
-                            rep.backspaces,
-                        );
-                        if let Some(target) = execute_os_replacement(
+                        dispatch_replacement(
                             fg,
                             &rep,
                             &rx,
                             &worker_state,
                             hwnd,
-                            extra_bs,
-                        ) {
-                            last_switch_at = Some((Instant::now(), target));
-                            if let Ok(m_slot) = MAIN_HWND.lock() {
-                                if *m_slot != 0 {
-                                    PostMessageW(*m_slot as HWND, WM_ENGINE_NOTIFY, 0, 0);
-                                }
-                            }
-                        }
+                            &last_proc_name,
+                            is_first_word_in_field,
+                            &mut last_switch_at,
+                        );
                     }
                     is_first_word_in_field = ch == '\n';
                 }
@@ -2915,6 +1582,21 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                     is_first_word_in_field = true;
                     if let Ok(mut st) = worker_state.lock() {
                         st.engine.reset_all_buffers();
+                    }
+                }
+                HookEvent::CheckCapsOnSwitch { hwnd } => {
+                    last_switch_at = None;
+                    is_first_word_in_field = true;
+                    if let Ok(mut st) = worker_state.lock() {
+                        st.engine.reset_all_buffers();
+                    }
+                    if SMART_CAPS_ENABLED.load(Ordering::Relaxed)
+                        && (GetKeyState(VK_CAPITAL) & 1) != 0
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(35));
+                        if detect_window_input_language(hwnd as HWND) == Language::Thai {
+                            release_caps_lock_if_on();
+                        }
                     }
                 }
                 HookEvent::SwitchBufferShortcut { hwnd } => {
@@ -2936,26 +1618,16 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         None
                     };
                     if let Some(rep) = rep_opt {
-                        let extra_bs = chromium_extra_backspaces(
-                            &last_proc_name,
-                            is_first_word_in_field,
-                            rep.backspaces,
-                        );
-                        if let Some(target) = execute_os_replacement(
+                        dispatch_replacement(
                             fg,
                             &rep,
                             &rx,
                             &worker_state,
                             hwnd,
-                            extra_bs,
-                        ) {
-                            last_switch_at = Some((Instant::now(), target));
-                            if let Ok(m_slot) = MAIN_HWND.lock() {
-                                if *m_slot != 0 {
-                                    PostMessageW(*m_slot as HWND, WM_ENGINE_NOTIFY, 0, 0);
-                                }
-                            }
-                        }
+                            &last_proc_name,
+                            is_first_word_in_field,
+                            &mut last_switch_at,
+                        );
                     }
                 }
                 HookEvent::SwitchSelectedShortcut { hwnd } => {
@@ -2964,11 +1636,11 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                 HookEvent::ToggleMode => {
                     if let Ok(mut st) = worker_state.lock() {
                         st.engine.toggle_online_offline_mode();
+                        let _ = st.engine.save_config_only();
                     }
-                    if let Ok(m_slot) = MAIN_HWND.lock() {
-                        if *m_slot != 0 {
-                            PostMessageW(*m_slot as HWND, WM_ENGINE_NOTIFY, 0, 0);
-                        }
+                    let m_hwnd = MAIN_HWND_ATOM.load(Ordering::Acquire);
+                    if m_hwnd != 0 {
+                        PostMessageW(m_hwnd as HWND, WM_ENGINE_NOTIFY, 0, 0);
                     }
                 }
             }
@@ -3014,7 +1686,7 @@ fn is_modifier_vk(vk: u32) -> bool {
 unsafe extern "system" fn low_level_mouse_proc(
     n_code: i32,
     w_param: WPARAM,
-    _l_param: LPARAM,
+    l_param: LPARAM,
 ) -> LRESULT {
     if n_code >= 0
         && (w_param == WM_LBUTTONDOWN as usize || w_param == WM_RBUTTONDOWN as usize)
@@ -3022,13 +1694,11 @@ unsafe extern "system" fn low_level_mouse_proc(
         if DEFER_ACTIVE.load(Ordering::Acquire) {
             DEFER_ABORTED.store(true, Ordering::Release);
         }
-        if let Ok(guard) = HOOK_SENDER.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(HookEvent::ClearBuffer);
-            }
+        if let Some(tx) = HOOK_TX.get() {
+            let _ = tx.send(HookEvent::ClearBuffer);
         }
     }
-    CallNextHookEx(null_mut(), n_code, w_param, _l_param)
+    CallNextHookEx(null_mut(), n_code, w_param, l_param)
 }
 
 unsafe extern "system" fn low_level_kbd_proc(
@@ -3040,30 +1710,47 @@ unsafe extern "system" fn low_level_kbd_proc(
         let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
         if (kb.flags & 0x10) == 0 {
             let vk = kb.vkCode;
-            if is_modifier_vk(vk) {
-                return CallNextHookEx(null_mut(), n_code, w_param, l_param);
-            }
-
             let shift_down = (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
             let ctrl_down = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
             let alt_down = (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0;
             let win_down = (GetAsyncKeyState(VK_LWIN) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_RWIN) as u16 & 0x8000) != 0;
             let caps_on = (GetKeyState(VK_CAPITAL) & 1) != 0;
+            let smart_caps = SMART_CAPS_ENABLED.load(Ordering::Relaxed);
             let fg_hwnd = GetForegroundWindow() as usize;
 
-            if DEFER_ACTIVE.load(Ordering::Acquire) {
-                if let Ok(m_slot) = MAIN_HWND.lock() {
-                    if *m_slot != 0 && fg_hwnd == *m_slot {
-                        return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+            if is_modifier_vk(vk) {
+                if smart_caps && caps_on {
+                    let hk = read_windows_lang_hotkey();
+                    let is_mod_switch = (hk == 1 && alt_down && shift_down)
+                        || (hk == 2 && ctrl_down && shift_down);
+                    if is_mod_switch {
+                        if let Some(tx) = HOOK_TX.get() {
+                            let _ = tx.send(HookEvent::CheckCapsOnSwitch { hwnd: fg_hwnd });
+                        }
                     }
+                }
+                return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+            }
+
+            let map_key = |v: u32| -> Option<char> {
+                let lang = if caps_on && smart_caps {
+                    detect_window_input_language(fg_hwnd as HWND)
+                } else {
+                    Language::English
+                };
+                vk_to_us_char_for_lang(v, shift_down, caps_on, lang, smart_caps)
+            };
+
+            if DEFER_ACTIVE.load(Ordering::Acquire) {
+                let m_hwnd = MAIN_HWND_ATOM.load(Ordering::Relaxed);
+                if m_hwnd != 0 && fg_hwnd == m_hwnd {
+                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
                 }
                 if win_down
                     || ctrl_down
                     || alt_down
-                    || (vk == VK_OEM_3 as u32
-                        && !shift_down
-                        && read_windows_lang_hotkey() == 4)
+                    || (vk == VK_OEM_3 as u32 && !shift_down && read_windows_lang_hotkey() == 4)
                 {
                     DEFER_ABORTED.store(true, Ordering::Release);
                     return CallNextHookEx(null_mut(), n_code, w_param, l_param);
@@ -3078,7 +1765,7 @@ unsafe extern "system" fn low_level_kbd_proc(
                 } else if vk == VK_TAB as u32 {
                     Some(DeferredKey::Boundary('\t'))
                 } else {
-                    vk_to_us_char(vk, shift_down, caps_on).map(DeferredKey::Printable)
+                    map_key(vk).map(DeferredKey::Printable)
                 };
 
                 if let Some(dk) = mapped_dk {
@@ -3102,82 +1789,80 @@ unsafe extern "system" fn low_level_kbd_proc(
             }
 
             if !IS_INJECTING.load(Ordering::Acquire) {
-                if let Ok(guard) = HOOK_SENDER.lock() {
-                    if let Some(tx) = guard.as_ref() {
-                        if ctrl_down && !shift_down && !alt_down && vk == VK_CAPITAL as u32 {
-                            let _ = tx.send(HookEvent::ToggleMode);
-                            return 1;
-                        }
-                        let buf_sc = ACTIVE_BUF_SC.load(Ordering::Relaxed);
-                        let sel_sc = ACTIVE_SEL_SC.load(Ordering::Relaxed);
-                        let hit_buf = match buf_sc {
-                            1 => ctrl_down && !shift_down && vk == VK_BACK as u32,
-                            2 => vk == VK_PAUSE as u32,
-                            _ => shift_down && !ctrl_down && vk == VK_BACK as u32,
-                        };
-                        if hit_buf {
-                            let _ = tx.send(HookEvent::SwitchBufferShortcut { hwnd: fg_hwnd });
-                            return 1;
-                        }
-                        let hit_sel = match sel_sc {
-                            1 => vk == VK_SCROLL as u32,
-                            _ => shift_down && !ctrl_down && vk == VK_CAPITAL as u32,
-                        };
-                        if hit_sel {
-                            let _ = tx.send(HookEvent::SwitchSelectedShortcut { hwnd: fg_hwnd });
-                            return 1;
-                        }
+                if let Some(tx) = HOOK_TX.get() {
+                    if ctrl_down && !shift_down && !alt_down && vk == VK_CAPITAL as u32 {
+                        let _ = tx.send(HookEvent::ToggleMode);
+                        return 1;
+                    }
+                    let buf_sc = ACTIVE_BUF_SC.load(Ordering::Relaxed);
+                    let sel_sc = ACTIVE_SEL_SC.load(Ordering::Relaxed);
+                    let hit_buf = match buf_sc {
+                        1 => ctrl_down && !shift_down && vk == VK_BACK as u32,
+                        2 => vk == VK_PAUSE as u32,
+                        _ => shift_down && !ctrl_down && vk == VK_BACK as u32,
+                    };
+                    if hit_buf {
+                        let _ = tx.send(HookEvent::SwitchBufferShortcut { hwnd: fg_hwnd });
+                        return 1;
+                    }
+                    let hit_sel = match sel_sc {
+                        1 => vk == VK_SCROLL as u32,
+                        _ => shift_down && !ctrl_down && vk == VK_CAPITAL as u32,
+                    };
+                    if hit_sel {
+                        let _ = tx.send(HookEvent::SwitchSelectedShortcut { hwnd: fg_hwnd });
+                        return 1;
+                    }
 
-                        if let Ok(m_slot) = MAIN_HWND.lock() {
-                            if *m_slot != 0 && fg_hwnd == *m_slot {
-                                return CallNextHookEx(null_mut(), n_code, w_param, l_param);
-                            }
-                        }
+                    let m_hwnd = MAIN_HWND_ATOM.load(Ordering::Relaxed);
+                    if m_hwnd != 0 && fg_hwnd == m_hwnd {
+                        return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                    }
 
-                        if win_down || ctrl_down || alt_down {
-                            let _ = tx.send(HookEvent::ClearBuffer);
-                        } else if vk == VK_OEM_3 as u32
-                            && !shift_down
-                            && read_windows_lang_hotkey() == 4
-                        {
-                            let _ = tx.send(HookEvent::ClearBuffer);
-                        } else if vk == VK_BACK as u32 {
-                            let _ = tx.send(HookEvent::Backspace);
-                        } else if vk == VK_SPACE as u32 {
-                            let _ = tx.send(HookEvent::Boundary {
-                                ch: ' ',
-                                hwnd: fg_hwnd,
-                            });
-                        } else if vk == VK_RETURN as u32 {
-                            let _ = tx.send(HookEvent::Boundary {
-                                ch: '\n',
-                                hwnd: fg_hwnd,
-                            });
-                        } else if vk == VK_TAB as u32 {
-                            let _ = tx.send(HookEvent::Boundary {
-                                ch: '\t',
-                                hwnd: fg_hwnd,
-                            });
-                        } else if matches!(
-                            vk as i32,
-                            VK_LEFT
-                                | VK_RIGHT
-                                | VK_UP
-                                | VK_DOWN
-                                | VK_HOME
-                                | VK_END
-                                | VK_PRIOR
-                                | VK_NEXT
-                                | VK_DELETE
-                                | VK_ESCAPE
-                        ) {
-                            let _ = tx.send(HookEvent::ClearBuffer);
-                        } else if let Some(us_char) = vk_to_us_char(vk, shift_down, caps_on) {
-                            let _ = tx.send(HookEvent::PrintableKey {
-                                us_char,
-                                hwnd: fg_hwnd,
-                            });
-                        }
+                    let is_win_space = win_down && vk == VK_SPACE as u32;
+                    let is_tilde_switch =
+                        vk == VK_OEM_3 as u32 && !shift_down && read_windows_lang_hotkey() == 4;
+
+                    if is_win_space || is_tilde_switch {
+                        let _ = tx.send(HookEvent::CheckCapsOnSwitch { hwnd: fg_hwnd });
+                    } else if win_down || ctrl_down || alt_down {
+                        let _ = tx.send(HookEvent::ClearBuffer);
+                    } else if vk == VK_BACK as u32 {
+                        let _ = tx.send(HookEvent::Backspace);
+                    } else if vk == VK_SPACE as u32 {
+                        let _ = tx.send(HookEvent::Boundary {
+                            ch: ' ',
+                            hwnd: fg_hwnd,
+                        });
+                    } else if vk == VK_RETURN as u32 {
+                        let _ = tx.send(HookEvent::Boundary {
+                            ch: '\n',
+                            hwnd: fg_hwnd,
+                        });
+                    } else if vk == VK_TAB as u32 {
+                        let _ = tx.send(HookEvent::Boundary {
+                            ch: '\t',
+                            hwnd: fg_hwnd,
+                        });
+                    } else if matches!(
+                        vk as i32,
+                        VK_LEFT
+                            | VK_RIGHT
+                            | VK_UP
+                            | VK_DOWN
+                            | VK_HOME
+                            | VK_END
+                            | VK_PRIOR
+                            | VK_NEXT
+                            | VK_DELETE
+                            | VK_ESCAPE
+                    ) {
+                        let _ = tx.send(HookEvent::ClearBuffer);
+                    } else if let Some(us_char) = map_key(vk) {
+                        let _ = tx.send(HookEvent::PrintableKey {
+                            us_char,
+                            hwnd: fg_hwnd,
+                        });
                     }
                 }
             }
@@ -3379,7 +2064,7 @@ fn perform_self_install_custom(
     let uninst_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\KeySwitch";
     run_reg_add(&["add", uninst_key, "/v", "DisplayName", "/t", "REG_SZ", "/d", APP_BRAND_NAME, "/f"])?;
     run_reg_add(&["add", uninst_key, "/v", "Publisher", "/t", "REG_SZ", "/d", APP_AUTHOR, "/f"])?;
-    run_reg_add(&["add", uninst_key, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", "2.0", "/f"])?;
+    run_reg_add(&["add", uninst_key, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", APP_VERSION, "/f"])?;
     run_reg_add(&["add", uninst_key, "/v", "DisplayIcon", "/t", "REG_SZ", "/d", &ico_str, "/f"])?;
     run_reg_add(&["add", uninst_key, "/v", "InstallLocation", "/t", "REG_SZ", "/d", &install_dir_str, "/f"])?;
     run_reg_add(&[
@@ -3442,37 +2127,24 @@ fn perform_self_install_custom(
     if launch_after {
         let _ = std::process::Command::new(&target_exe).spawn();
     }
-
     Ok(target_exe)
 }
 
-fn parse_args() -> (bool, bool, bool, bool) {
+fn parse_args() -> (bool, bool, bool) {
     let args: Vec<String> = std::env::args().collect();
     let mut silent_install = false;
-    let mut wizard_install = false;
     let mut uninstall_mode = false;
     let mut autostart_launch = false;
     for arg in args.iter().skip(1) {
         if arg == "--install" || arg == "/install" || arg == "/S" {
             silent_install = true;
-        } else if arg == "--setup" {
-            wizard_install = true;
         } else if arg == "--uninstall" {
             uninstall_mode = true;
         } else if arg == "--autostart" {
             autostart_launch = true;
         }
     }
-    if !uninstall_mode && !silent_install {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(stem) = exe.file_stem().map(|s| s.to_string_lossy().to_lowercase()) {
-                if stem.contains("install") || stem.contains("setup") {
-                    wizard_install = true;
-                }
-            }
-        }
-    }
-    (silent_install, wizard_install, uninstall_mode, autostart_launch)
+    (silent_install, uninstall_mode, autostart_launch)
 }
 
 fn main() {
@@ -3480,7 +2152,7 @@ fn main() {
         SetProcessDPIAware();
     }
 
-    let (silent_install, wizard_install, uninstall_mode, autostart_launch) = parse_args();
+    let (silent_install, uninstall_mode, autostart_launch) = parse_args();
 
     if uninstall_mode {
         apply_windows_autostart_registry(false);
@@ -3500,55 +2172,32 @@ fn main() {
         return;
     }
 
-    let _single_instance_mutex = if !wizard_install {
-        unsafe {
-            let mutex_name = to_wstring("Local\\KeySwitch_SingleInstance_Mutex_v2");
-            let h_mutex = winapi::um::synchapi::CreateMutexW(null_mut(), 0, mutex_name.as_ptr());
-            if winapi::um::errhandlingapi::GetLastError() == 183 {
-                if !autostart_launch {
-                    let cls = to_wstring("KeySwitchNativeMainWnd");
-                    let existing = FindWindowW(cls.as_ptr(), null_mut());
-                    if !existing.is_null() {
-                        PostMessageW(existing, WM_COMMAND, CMD_OPEN_CONFIG, 0);
-                    }
+    let _single_instance_mutex = unsafe {
+        let mutex_name = to_wstring("Local\\KeySwitch_SingleInstance_Mutex_v2");
+        let h_mutex = winapi::um::synchapi::CreateMutexW(null_mut(), 0, mutex_name.as_ptr());
+        if winapi::um::errhandlingapi::GetLastError() == 183 {
+            if !autostart_launch {
+                let cls = to_wstring("KeySwitchNativeMainWnd");
+                let existing = FindWindowW(cls.as_ptr(), null_mut());
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_COMMAND, CMD_SHOW_STATUS, 0);
                 }
-                if !h_mutex.is_null() {
-                    winapi::um::handleapi::CloseHandle(h_mutex);
-                }
-                return;
             }
-            h_mutex
+            if !h_mutex.is_null() {
+                winapi::um::handleapi::CloseHandle(h_mutex);
+            }
+            return;
         }
-    } else {
-        null_mut()
+        h_mutex
     };
 
     let mut engine = RightLangEngine::new();
     engine.auto_start = is_windows_autostart_enabled();
-    sync_active_shortcut_atomics(&engine);
+    sync_engine_atomics(&engine);
     let initial_mode = engine.mode;
-    let draft = ConfigDraft::from_engine(&engine);
-    let initial_view = if wizard_install {
-        ActiveView::InstallerWizard
-    } else {
-        ActiveView::ConfigForm
-    };
-    let (win_w, win_h) = view_dimensions(initial_view);
 
     let app_state = Arc::new(Mutex::new(AppUiState {
         engine,
-        draft,
-        active_view: initial_view,
-        is_installer_process: wizard_install,
-        inst_step: 0,
-        inst_desktop_shortcut: true,
-        inst_autostart: true,
-        inst_launch_now: true,
-        win_w,
-        win_h,
-        hover_pos: (-1, -1),
-        regions: Vec::with_capacity(16),
-        status_banner: None,
         toast_undo_rect: RECT {
             left: 14,
             top: 60,
@@ -3562,16 +2211,13 @@ fn main() {
             bottom: 82,
         },
     }));
-
-    if let Ok(mut slot) = GLOBAL_APP_STATE.lock() {
-        *slot = Some(Arc::clone(&app_state));
-    }
+    let _ = GLOBAL_APP_STATE.set(Arc::clone(&app_state));
 
     unsafe {
         let h_instance = GetModuleHandleW(null_mut());
         let main_cls = to_wstring("KeySwitchNativeMainWnd");
         let toast_cls = to_wstring("KeySwitchNativeToastWnd");
-        let h_icon_big = create_keyswitch_hicon(32, CorrectionMode::Online);
+        let h_icon_big = create_keyswitch_hicon(32, initial_mode);
 
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(main_wnd_proc);
@@ -3588,30 +2234,15 @@ fn main() {
         twc.lpszClassName = toast_cls.as_ptr();
         RegisterClassW(&twc);
 
-        let base_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let style = base_style | if wizard_install { WS_VISIBLE } else { 0 };
-
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: win_w,
-            bottom: win_h,
-        };
-        AdjustWindowRectEx(&mut rc, base_style, 0, 0);
-        let outer_w = rc.right - rc.left;
-        let outer_h = rc.bottom - rc.top;
-        let (pos_x, pos_y) = center_screen_pos(outer_w, outer_h);
-
-        let title_str = view_title();
         let hwnd = CreateWindowExW(
             0,
             main_cls.as_ptr(),
-            to_wstring(title_str).as_ptr(),
-            style,
-            pos_x,
-            pos_y,
-            outer_w,
-            outer_h,
+            to_wstring(APP_BRAND_NAME).as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
             null_mut(),
             null_mut(),
             h_instance,
@@ -3620,9 +2251,7 @@ fn main() {
         if hwnd.is_null() {
             return;
         }
-        if let Ok(mut m_slot) = MAIN_HWND.lock() {
-            *m_slot = hwnd as usize;
-        }
+        MAIN_HWND_ATOM.store(hwnd as usize, Ordering::Release);
 
         let (tx_pos, ty_pos) = bottom_right_workarea_pos(250, 90);
         let toast_hwnd = CreateWindowExW(
@@ -3639,19 +2268,15 @@ fn main() {
             h_instance,
             null_mut(),
         );
-        if let Ok(mut t_slot) = TOAST_HWND.lock() {
-            *t_slot = toast_hwnd as usize;
-        }
+        TOAST_HWND_ATOM.store(toast_hwnd as usize, Ordering::Release);
 
-        if !wizard_install {
-            let _ = read_windows_lang_hotkey();
-            let tbc = RegisterWindowMessageW(to_wstring("TaskbarCreated").as_ptr());
-            WM_TASKBARCREATED.store(tbc, Ordering::Relaxed);
-            if !add_or_update_tray_icon(hwnd, initial_mode, true) {
-                SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
-            }
-            start_keyboard_worker_and_hook(Arc::clone(&app_state));
+        let _ = read_windows_lang_hotkey();
+        let tbc = RegisterWindowMessageW(to_wstring("TaskbarCreated").as_ptr());
+        WM_TASKBARCREATED.store(tbc, Ordering::Relaxed);
+        if !add_or_update_tray_icon(hwnd, initial_mode, true) {
+            SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
         }
+        start_keyboard_worker_and_hook(Arc::clone(&app_state));
 
         let h_cur = winapi::um::processthreadsapi::GetCurrentProcess();
         let _ = winapi::um::winbase::SetProcessWorkingSetSize(h_cur, usize::MAX, usize::MAX);
