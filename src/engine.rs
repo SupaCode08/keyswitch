@@ -1,31 +1,20 @@
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const APP_BRAND_NAME: &str = "KeySwitch";
-pub const APP_VERSION: &str = "2.0";
+pub const APP_VERSION: &str = "3.0";
 pub const APP_AUTHOR: &str = "KeySwitch";
 
-pub const DEFAULT_QUOTA: f64 = 0.12;
 pub const DEFAULT_MIN_MIDWORD_LEN: usize = 4;
 pub const DEFAULT_MAX_THRESHOLD: usize = 8;
-pub const ADD_DISTANCE: f64 = 1.0;
-pub const DELETE_DISTANCE: f64 = 1.0;
-pub const DEFAULT_ADJACENT_COLUMN_DISTANCE: f64 = 0.15;
-pub const DEFAULT_ADJACENT_ROW_DISTANCE: f64 = 0.70;
-pub const DEFAULT_SHIFT_DISTANCE: f64 = 0.40;
-pub const DEFAULT_CHANGE_DISTANCE: f64 = 1.00;
-pub const DEFAULT_MAX_DEPTH: usize = 3;
-pub const DEFAULT_TOLERANCE: usize = 3;
 pub const NOTIFIER_DEFAULT_OPACITY: f32 = 0.92;
 pub const NOTIFIER_DISPLAY_INTERVAL_MS: f32 = 2600.0;
 pub const ENG_TRIM_END: &[char] = &['.', ',', ';', ':', '!', '?', ' '];
 pub const THAI_TRIM_END: &[char] = &['ๆ', 'ฯ', '.', ',', ';', ':', '!', '?', ' '];
 
-pub const EMBEDDED_ADJACENT_COL: &str = include_str!("../data/adjacent-column.txt");
-pub const EMBEDDED_SHIFT: &str = include_str!("../data/shift.txt");
 pub const EMBEDDED_ENG_DICT: &str = include_str!("../dict/eng.txt");
 pub const EMBEDDED_THAI_DICT: &str = include_str!("../dict/thai.txt");
 pub const EMBEDDED_USER_EN: &str = include_str!("../dict/user.en.txt");
@@ -410,8 +399,131 @@ pub fn convert_char_language(c: char) -> char {
     }
 }
 
+pub fn is_all_caps_ascii_word(s: &str) -> bool {
+    let mut upper = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_lowercase() {
+            return false;
+        }
+        if b.is_ascii_uppercase() {
+            upper += 1;
+        }
+    }
+    upper >= 2
+}
+
 pub fn convert_string_language(s: &str) -> String {
     s.chars().map(convert_char_language).collect()
+}
+
+pub fn convert_string_language_smart(s: &str, smart_caps: bool) -> String {
+    if smart_caps
+        && !s.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c))
+        && is_all_caps_ascii_word(s)
+    {
+        return s
+            .chars()
+            .map(|c| {
+                let low = c.to_ascii_lowercase();
+                let mapped = us_to_thai_char(low);
+                if mapped != low {
+                    mapped
+                } else {
+                    convert_char_language(c)
+                }
+            })
+            .collect();
+    }
+    convert_string_language(s)
+}
+
+const EN_GOOD_BIGRAMS: &[[u8; 2]] = &[
+    *b"th", *b"he", *b"in", *b"er", *b"an", *b"re", *b"on", *b"at", *b"en", *b"nd", *b"ti",
+    *b"es", *b"or", *b"te", *b"of", *b"ed", *b"is", *b"it", *b"al", *b"ar", *b"st", *b"to",
+    *b"nt", *b"ng", *b"se", *b"ha", *b"as", *b"ou", *b"io", *b"le", *b"ve", *b"co", *b"me",
+    *b"de", *b"hi", *b"ri", *b"ro", *b"ic", *b"ne", *b"ea", *b"ra", *b"ce", *b"li", *b"ch",
+    *b"ll", *b"be", *b"ma", *b"si", *b"om", *b"ur", *b"di", *b"sc", *b"rd", *b"sh", *b"pr",
+    *b"tr", *b"pl", *b"cl", *b"gr", *b"cr", *b"br", *b"dr", *b"fr",
+];
+
+const EN_BAD_BIGRAMS: &[[u8; 2]] = &[
+    *b"qx", *b"qz", *b"xq", *b"zq", *b"jq", *b"vx", *b"wx", *b"qp", *b"kd", *b"dq", *b"pz",
+];
+
+const TH_GOOD_BIGRAMS: &[(char, char)] = &[
+    ('ส', 'ว'), ('ว', 'ั'), ('ส', 'ด'), ('ด', 'ี'), ('ก', 'า'), ('า', 'ร'), ('ร', 'ะ'),
+    ('จ', 'ะ'), ('ไ', 'ม'), ('ม', '่'), ('ไ', 'ด'), ('ด', '้'), ('เ', 'ป'), ('ป', '็'),
+    ('ท', 'ี'), ('ี', '่'), ('ข', 'อ'), ('อ', 'ง'), ('แ', 'ล'), ('ล', '้'), ('้', 'ว'),
+    ('ค', 'ว'), ('ว', 'า'), ('า', 'ม'), ('อ', 'ย'), ('ย', 'ู'), ('ค', 'น'), ('ท', 'ำ'),
+    ('น', 'า'), ('า', 'น'), ('ม', 'า'), ('า', 'ก'), ('ไ', 'ป'), ('ก', 'ร'), ('ป', 'ร'),
+    ('ค', 'ร'), ('ต', 'ร'), ('พ', 'ร'), ('ก', 'ล'), ('ค', 'ล'), ('ใ', 'ห'), ('ห', '้'),
+    ('น', 'ี'), ('น', 'ั'), ('น', 'ะ'), ('ร', 'ั'), ('ั', 'บ'), ('ค', 'ะ'), ('ค', '่'),
+];
+
+pub fn en_bigram_score(s: &str) -> i32 {
+    let mut bytes = [0u8; 64];
+    let mut n = 0usize;
+    let mut vowels = 0i32;
+    for b in s.bytes() {
+        if !b.is_ascii() {
+            return -20;
+        }
+        let lb = b.to_ascii_lowercase();
+        if lb.is_ascii_alphabetic() {
+            if matches!(lb, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
+                vowels += 1;
+            }
+            if n < 64 {
+                bytes[n] = lb;
+                n += 1;
+            }
+        }
+    }
+    if n < 2 {
+        return 0;
+    }
+    let mut score = if vowels == 0 { -12 } else { 4 };
+    for pair in bytes[..n].windows(2) {
+        let p = [pair[0], pair[1]];
+        if EN_GOOD_BIGRAMS.contains(&p) {
+            score += 4;
+        } else if EN_BAD_BIGRAMS.contains(&p) {
+            score -= 5;
+        }
+    }
+    score
+}
+
+pub fn thai_bigram_score(s: &str) -> i32 {
+    if s.is_empty() || !has_valid_thai_sequence(s) {
+        return -20;
+    }
+    let mut score = 6i32;
+    let mut prev: Option<char> = None;
+    let mut rare_shifted = 0i32;
+    let mut thai_count = 0i32;
+    for c in s.chars() {
+        let u = c as u32;
+        if (0x0E01..=0x0E5B).contains(&u) {
+            thai_count += 1;
+            if matches!(
+                c,
+                '็' | 'ฎ' | 'ฏ' | 'ฑ' | 'ฒ' | 'ฆ' | 'ฌ' | 'ญ' | 'ษ' | 'ฯ' | 'ฤ' | 'ฦ' | 'ฮ' | 'ฬ'
+            ) {
+                rare_shifted += 1;
+            }
+        }
+        if let Some(p) = prev {
+            if TH_GOOD_BIGRAMS.contains(&(p, c)) {
+                score += 4;
+            }
+        }
+        prev = Some(c);
+    }
+    if thai_count == 0 {
+        return -20;
+    }
+    score - rare_shifted * 5
 }
 
 pub fn map_keystroke_to_both(c: char, _active_lang: Language) -> (char, char) {
@@ -420,6 +532,21 @@ pub fn map_keystroke_to_both(c: char, _active_lang: Language) -> (char, char) {
     } else {
         (c, us_to_thai_char(c))
     }
+}
+
+pub fn vk_to_us_char_for_lang(
+    vk: u32,
+    shift: bool,
+    caps_lock: bool,
+    active_lang: Language,
+    smart_caps: bool,
+) -> Option<char> {
+    let eff_caps = if smart_caps && active_lang == Language::Thai {
+        false
+    } else {
+        caps_lock
+    };
+    vk_to_us_char(vk, shift, eff_caps)
 }
 
 pub fn vk_to_us_char(vk: u32, shift: bool, caps_lock: bool) -> Option<char> {
@@ -458,36 +585,6 @@ pub fn vk_to_us_char(vk: u32, shift: bool, caps_lock: bool) -> Option<char> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CharDistanceKind {
-    AdjacentColumn = 1,
-    AdjacentRow = 2,
-    Shift = 3,
-}
-
-#[derive(Debug, Clone)]
-pub struct DistanceConfig {
-    pub quota: f64,
-    pub max_threshold: usize,
-    pub adjacent_column_distance: f64,
-    pub adjacent_row_distance: f64,
-    pub shift_distance: f64,
-    pub change_distance: f64,
-}
-
-impl Default for DistanceConfig {
-    fn default() -> Self {
-        Self {
-            quota: DEFAULT_QUOTA,
-            max_threshold: DEFAULT_MAX_THRESHOLD,
-            adjacent_column_distance: DEFAULT_ADJACENT_COLUMN_DISTANCE,
-            adjacent_row_distance: DEFAULT_ADJACENT_ROW_DISTANCE,
-            shift_distance: DEFAULT_SHIFT_DISTANCE,
-            change_distance: DEFAULT_CHANGE_DISTANCE,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct FilterEval {
     pub is_exact_match: bool,
@@ -495,29 +592,11 @@ pub struct FilterEval {
     pub is_close_prefix_match: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct WordSlice {
-    offset: u32,
-    len: u16,
-}
-
-#[derive(Debug, Clone)]
-struct FlatTrieNode {
-    ch: char,
-    first_child: u32,
-    next_sibling: u32,
-    word_ids: Vec<u32>,
-}
-
-const INVALID_NODE: u32 = u32::MAX;
-
 pub struct WordDictFilter {
     pub language: Language,
     pub user_words: BTreeSet<String>,
-    pub word_set: HashSet<String>,
-    char_pool: Vec<char>,
-    word_slices: Vec<WordSlice>,
-    trie_nodes: Vec<FlatTrieNode>,
+    arena: String,
+    entries: Vec<(u32, u16)>,
     pub buffer: String,
 }
 
@@ -526,48 +605,37 @@ impl WordDictFilter {
         let mut filter = Self {
             language,
             user_words: BTreeSet::new(),
-            word_set: HashSet::new(),
-            char_pool: Vec::new(),
-            word_slices: Vec::new(),
-            trie_nodes: Vec::new(),
+            arena: String::new(),
+            entries: Vec::new(),
             buffer: String::with_capacity(32),
         };
         filter.rebuild(base_words, user_words);
         filter
     }
 
+    #[inline]
+    fn entry_str(&self, off: u32, len: u16) -> &str {
+        let s = off as usize;
+        &self.arena[s..s + len as usize]
+    }
+
     pub fn rebuild(&mut self, base_words: Vec<String>, user_words: Vec<String>) {
         self.user_words.clear();
-        self.word_set.clear();
-        self.char_pool.clear();
-        self.word_slices.clear();
-        self.trie_nodes.clear();
+        self.arena.clear();
+        self.entries.clear();
 
-        self.trie_nodes.push(FlatTrieNode {
-            ch: '\0',
-            first_child: INVALID_NODE,
-            next_sibling: INVALID_NODE,
-            word_ids: Vec::new(),
-        });
-
-        let total_cap =
-            base_words.len() + user_words.len() + COMMON_SHORT_EN.len() + COMMON_MODERN_EN.len();
-        self.word_set.reserve(total_cap);
-        self.word_slices.reserve(total_cap);
-        self.char_pool.reserve(total_cap * 6);
-        self.trie_nodes.reserve(4096);
-
+        let mut all: Vec<String> = Vec::with_capacity(
+            base_words.len() + user_words.len() + COMMON_SHORT_EN.len() + COMMON_MODERN_EN.len(),
+        );
         for w in base_words {
             let trimmed = w.trim().to_lowercase();
-            if !trimmed.is_empty() && self.word_set.insert(trimmed.clone()) {
-                self.insert_into_arena_and_trie(&trimmed);
+            if !trimmed.is_empty() && trimmed.len() <= u16::MAX as usize {
+                all.push(trimmed);
             }
         }
         if self.language == Language::English {
             for &short_w in COMMON_SHORT_EN.iter().chain(COMMON_MODERN_EN.iter()) {
-                if self.word_set.insert(short_w.to_string()) {
-                    self.insert_into_arena_and_trie(short_w);
-                }
+                all.push(short_w.to_string());
             }
         }
         for w in user_words {
@@ -576,99 +644,69 @@ impl WordDictFilter {
                 Language::English => is_sane_user_word_en(&trimmed),
                 Language::Thai => is_sane_user_word_th(&trimmed),
             };
-            if valid {
-                if self.word_set.insert(trimmed.clone()) {
-                    self.insert_into_arena_and_trie(&trimmed);
-                }
+            if valid && trimmed.len() <= u16::MAX as usize {
+                all.push(trimmed.clone());
                 self.user_words.insert(trimmed);
             }
         }
-        self.word_set.shrink_to_fit();
-        self.char_pool.shrink_to_fit();
-        self.word_slices.shrink_to_fit();
-        for node in &mut self.trie_nodes {
-            node.word_ids.shrink_to_fit();
-        }
-        self.trie_nodes.shrink_to_fit();
-    }
 
-    fn insert_into_arena_and_trie(&mut self, word: &str) {
-        let offset = self.char_pool.len() as u32;
-        let mut char_len = 0u16;
-        let mut prefix_chars = ['\0'; DEFAULT_MAX_DEPTH];
-        for c in word.chars() {
-            let idx = char_len as usize;
-            if idx < DEFAULT_MAX_DEPTH {
-                prefix_chars[idx] = c;
-            }
-            self.char_pool.push(c);
-            char_len = char_len.saturating_add(1);
-        }
-        if char_len == 0 {
-            return;
-        }
-        let word_id = self.word_slices.len() as u32;
-        self.word_slices.push(WordSlice {
-            offset,
-            len: char_len,
-        });
+        all.sort_unstable();
+        all.dedup();
 
-        let depth = (char_len as usize).min(DEFAULT_MAX_DEPTH);
-        let mut curr_node = 0u32;
-        for &pch in &prefix_chars[..depth] {
-            let mut child = self.trie_nodes[curr_node as usize].first_child;
-            let mut found = INVALID_NODE;
-            while child != INVALID_NODE {
-                if self.trie_nodes[child as usize].ch == pch {
-                    found = child;
-                    break;
-                }
-                child = self.trie_nodes[child as usize].next_sibling;
-            }
-            if found != INVALID_NODE {
-                curr_node = found;
-            } else {
-                let new_idx = self.trie_nodes.len() as u32;
-                let old_first = self.trie_nodes[curr_node as usize].first_child;
-                self.trie_nodes.push(FlatTrieNode {
-                    ch: pch,
-                    first_child: INVALID_NODE,
-                    next_sibling: old_first,
-                    word_ids: Vec::new(),
-                });
-                self.trie_nodes[curr_node as usize].first_child = new_idx;
-                curr_node = new_idx;
-            }
+        let total_bytes: usize = all.iter().map(|s| s.len()).sum();
+        self.arena.reserve_exact(total_bytes);
+        self.entries.reserve_exact(all.len());
+        for w in all {
+            let off = self.arena.len() as u32;
+            let len = w.len() as u16;
+            self.arena.push_str(&w);
+            self.entries.push((off, len));
         }
-        self.trie_nodes[curr_node as usize].word_ids.push(word_id);
     }
 
     #[inline]
-    fn get_word_chars(&self, word_id: u32) -> &[char] {
-        let slice = self.word_slices[word_id as usize];
-        let start = slice.offset as usize;
-        let end = start + (slice.len as usize);
-        &self.char_pool[start..end]
+    pub fn contains_word(&self, w: &str) -> bool {
+        self.entries
+            .binary_search_by(|&(off, len)| self.entry_str(off, len).cmp(w))
+            .is_ok()
     }
 
     pub fn add_user_word(&mut self, word: &str) -> bool {
         let trimmed = word.trim().to_lowercase();
-        if trimmed.is_empty() || self.word_set.contains(&trimmed) {
+        if trimmed.is_empty() || trimmed.len() > u16::MAX as usize {
             return false;
         }
-        self.word_set.insert(trimmed.clone());
-        self.insert_into_arena_and_trie(&trimmed);
-        self.user_words.insert(trimmed);
-        true
+        match self
+            .entries
+            .binary_search_by(|&(off, len)| self.entry_str(off, len).cmp(trimmed.as_str()))
+        {
+            Ok(_) => false,
+            Err(pos) => {
+                let off = self.arena.len() as u32;
+                let len = trimmed.len() as u16;
+                self.arena.push_str(&trimmed);
+                self.entries.insert(pos, (off, len));
+                self.user_words.insert(trimmed);
+                true
+            }
+        }
     }
 
     #[inline]
     pub fn contains_lower(&self, s: &str) -> bool {
         if !s.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.word_set.contains(s)
-        } else {
-            self.word_set.contains(&s.to_ascii_lowercase())
+            return self.contains_word(s);
         }
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (i, &b) in s.as_bytes().iter().enumerate() {
+                buf[i] = b.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..s.len()]) {
+                return self.contains_word(lower);
+            }
+        }
+        self.contains_word(&s.to_ascii_lowercase())
     }
 
     pub fn clear_buffer(&mut self) {
@@ -676,48 +714,35 @@ impl WordDictFilter {
     }
 
     pub fn has_prefix(&self, prefix: &str) -> bool {
-        let mut pchars = ['\0'; 64];
-        let mut plen = 0usize;
-        for c in prefix.chars() {
-            for lc in c.to_lowercase() {
-                if plen >= 64 {
-                    return false;
-                }
-                pchars[plen] = lc;
-                plen += 1;
-            }
-        }
-        if plen == 0 {
+        if prefix.is_empty() {
             return false;
         }
-        let depth = plen.min(DEFAULT_MAX_DEPTH);
-        let mut curr_node = 0u32;
-        for &pch in &pchars[..depth] {
-            let mut child = self.trie_nodes[curr_node as usize].first_child;
-            let mut found = INVALID_NODE;
-            while child != INVALID_NODE {
-                if self.trie_nodes[child as usize].ch == pch {
-                    found = child;
-                    break;
-                }
-                child = self.trie_nodes[child as usize].next_sibling;
-            }
-            if found == INVALID_NODE {
-                return false;
-            }
-            curr_node = found;
+        if !prefix.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.has_prefix_lower(prefix);
         }
-        if plen <= DEFAULT_MAX_DEPTH {
-            return true;
-        }
-        let word_ids = &self.trie_nodes[curr_node as usize].word_ids;
-        for &wid in word_ids {
-            let w_chars = self.get_word_chars(wid);
-            if w_chars.len() >= plen && w_chars[..plen] == pchars[..plen] {
-                return true;
+        if prefix.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (i, &b) in prefix.as_bytes().iter().enumerate() {
+                buf[i] = b.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..prefix.len()]) {
+                return self.has_prefix_lower(lower);
             }
         }
-        false
+        let lower = prefix.to_lowercase();
+        self.has_prefix_lower(&lower)
+    }
+
+    #[inline]
+    fn has_prefix_lower(&self, lower: &str) -> bool {
+        let idx = self
+            .entries
+            .partition_point(|&(off, len)| self.entry_str(off, len) < lower);
+        if let Some(&(off, len)) = self.entries.get(idx) {
+            self.entry_str(off, len).starts_with(lower)
+        } else {
+            false
+        }
     }
 
     pub fn try_compose(&self, s: &str) -> bool {
@@ -746,7 +771,7 @@ impl WordDictFilter {
         let max_end = (idx + 24).min(n);
         for end in (idx + 1..=max_end).rev() {
             let sub = &s[offsets[idx]..offsets[end]];
-            if self.word_set.contains(sub) && self.try_compose_from(s, offsets, end, memo) {
+            if self.contains_word(sub) && self.try_compose_from(s, offsets, end, memo) {
                 memo[idx] = 1;
                 return true;
             }
@@ -779,14 +804,14 @@ impl WordDictFilter {
             return memo[idx] == 1;
         }
         let tail = &s[offsets[idx]..offsets[n]];
-        if self.word_set.contains(tail) || self.has_prefix(tail) {
+        if self.contains_word(tail) || self.has_prefix_lower(tail) {
             memo[idx] = 1;
             return true;
         }
         let max_end = (idx + 24).min(n);
         for end in (idx + 1..max_end).rev() {
             let sub = &s[offsets[idx]..offsets[end]];
-            if self.word_set.contains(sub)
+            if self.contains_word(sub)
                 && self.try_compose_prefix_from(s, offsets, end, memo)
             {
                 memo[idx] = 1;
@@ -797,59 +822,38 @@ impl WordDictFilter {
         false
     }
 
-    pub fn evaluate(
-        &mut self,
-        dist_map: &HashMap<(char, char), CharDistanceKind>,
-        cfg: &DistanceConfig,
-    ) -> FilterEval {
-        self.evaluate_mode(dist_map, cfg, false)
+    pub fn evaluate(&self) -> FilterEval {
+        self.evaluate_mode(false)
     }
 
-    pub fn evaluate_mode(
-        &mut self,
-        dist_map: &HashMap<(char, char), CharDistanceKind>,
-        cfg: &DistanceConfig,
-        prefix_only: bool,
-    ) -> FilterEval {
-        let mut raw_chars = ['\0'; 128];
-        let mut raw_len = 0usize;
-        let mut first_raw = '\0';
-        for c in self.buffer.chars() {
-            if raw_len == 0 {
-                first_raw = c;
-            }
-            if raw_len < 128 {
-                raw_chars[raw_len] = c;
-                raw_len += 1;
-            }
-        }
-
-        let offset = if raw_len > 0 && matches!(first_raw, '(' | '[' | '{' | '"' | '\'' | '“' | '‘')
-        {
-            1
-        } else {
-            0
-        };
-
-        let mut full_norm = ['\0'; 128];
-        let mut full_n = 0usize;
-        for &c in &raw_chars[offset..raw_len] {
-            for lc in c.to_lowercase() {
-                if full_n < 128 {
-                    full_norm[full_n] = lc;
-                    full_n += 1;
-                }
-            }
-        }
-
-        if full_n == 0 {
+    pub fn evaluate_mode(&self, prefix_only: bool) -> FilterEval {
+        let trimmed = strip_leading_open_bracket(&self.buffer);
+        if trimmed.is_empty() {
             return FilterEval::default();
         }
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.eval_normalized(trimmed, prefix_only);
+        }
+        if trimmed.len() <= 192 {
+            let mut buf = [0u8; 192];
+            for (i, &b) in trimmed.as_bytes().iter().enumerate() {
+                buf[i] = b.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..trimmed.len()]) {
+                return self.eval_normalized(lower, prefix_only);
+            }
+        }
+        let lower = trimmed.to_lowercase();
+        self.eval_normalized(&lower, prefix_only)
+    }
 
-        let full_str: String = full_norm[..full_n].iter().collect();
-
-        if self.word_set.contains(&full_str)
-            || (self.language == Language::Thai && full_n >= 4 && self.try_compose(&full_str))
+    fn eval_normalized(&self, norm: &str, prefix_only: bool) -> FilterEval {
+        let char_len = norm.chars().count();
+        if char_len == 0 {
+            return FilterEval::default();
+        }
+        if self.contains_word(norm)
+            || (self.language == Language::Thai && char_len >= 4 && self.try_compose(norm))
         {
             return FilterEval {
                 is_exact_match: true,
@@ -857,10 +861,9 @@ impl WordDictFilter {
                 is_close_prefix_match: true,
             };
         }
-
         if prefix_only
-            && (self.has_prefix(&full_str)
-                || (self.language == Language::Thai && self.try_compose_prefix(&full_str)))
+            && (self.has_prefix_lower(norm)
+                || (self.language == Language::Thai && self.try_compose_prefix(norm)))
         {
             return FilterEval {
                 is_exact_match: false,
@@ -868,192 +871,7 @@ impl WordDictFilter {
                 is_close_prefix_match: true,
             };
         }
-
-        if full_n > 31 {
-            return FilterEval::default();
-        }
-
-        let n = full_n;
-        let input_slice = &full_norm[..n];
-
-        let allowed_distance = (n as f64) * cfg.quota;
-        let prune_limit = allowed_distance + 1e-9;
-        let mut exact_distance = 100.0_f64;
-        let mut best_distance = 100.0_f64;
-
-        let mut dp0 = [0.0_f64; 32];
-        for j in 0..=n {
-            dp0[j] = (j as f64) * DELETE_DISTANCE;
-        }
-
-        let mut d1_idx = self.trie_nodes[0].first_child;
-        while d1_idx != INVALID_NODE {
-            let node1_ch = self.trie_nodes[d1_idx as usize].ch;
-            let mut dp1 = [0.0_f64; 32];
-            let min1 = compute_dp_step(input_slice, node1_ch, 1, &dp0, &mut dp1, dist_map, cfg);
-            let pref1 = dp0[n].min(dp1[n]);
-
-            if min1 <= prune_limit {
-                self.eval_node_words(
-                    d1_idx,
-                    1,
-                    input_slice,
-                    &dp1,
-                    pref1,
-                    prune_limit,
-                    prefix_only,
-                    dist_map,
-                    cfg,
-                    &mut exact_distance,
-                    &mut best_distance,
-                );
-                if prefix_only && best_distance < prune_limit {
-                    break;
-                }
-
-                let mut d2_idx = self.trie_nodes[d1_idx as usize].first_child;
-                while d2_idx != INVALID_NODE {
-                    let node2_ch = self.trie_nodes[d2_idx as usize].ch;
-                    let mut dp2 = [0.0_f64; 32];
-                    let min2 =
-                        compute_dp_step(input_slice, node2_ch, 2, &dp1, &mut dp2, dist_map, cfg);
-                    let pref2 = pref1.min(dp2[n]);
-
-                    if min2 <= prune_limit || pref1 <= prune_limit {
-                        self.eval_node_words(
-                            d2_idx,
-                            2,
-                            input_slice,
-                            &dp2,
-                            pref2,
-                            prune_limit,
-                            prefix_only,
-                            dist_map,
-                            cfg,
-                            &mut exact_distance,
-                            &mut best_distance,
-                        );
-                        if prefix_only && best_distance < prune_limit {
-                            break;
-                        }
-
-                        if min2 <= prune_limit {
-                            let mut d3_idx = self.trie_nodes[d2_idx as usize].first_child;
-                            while d3_idx != INVALID_NODE {
-                                let node3_ch = self.trie_nodes[d3_idx as usize].ch;
-                                let mut dp3 = [0.0_f64; 32];
-                                let min3 = compute_dp_step(
-                                    input_slice,
-                                    node3_ch,
-                                    3,
-                                    &dp2,
-                                    &mut dp3,
-                                    dist_map,
-                                    cfg,
-                                );
-                                let pref3 = pref2.min(dp3[n]);
-
-                                if min3 <= prune_limit || pref2 <= prune_limit {
-                                    self.eval_node_words(
-                                        d3_idx,
-                                        3,
-                                        input_slice,
-                                        &dp3,
-                                        pref3,
-                                        prune_limit,
-                                        prefix_only,
-                                        dist_map,
-                                        cfg,
-                                        &mut exact_distance,
-                                        &mut best_distance,
-                                    );
-                                    if prefix_only && best_distance < prune_limit {
-                                        break;
-                                    }
-                                }
-                                d3_idx = self.trie_nodes[d3_idx as usize].next_sibling;
-                            }
-                            if prefix_only && best_distance < prune_limit {
-                                break;
-                            }
-                        }
-                    }
-                    d2_idx = self.trie_nodes[d2_idx as usize].next_sibling;
-                }
-                if prefix_only && best_distance < prune_limit {
-                    break;
-                }
-            }
-            d1_idx = self.trie_nodes[d1_idx as usize].next_sibling;
-        }
-
-        FilterEval {
-            is_exact_match: exact_distance < 1e-6,
-            is_close_match: exact_distance < allowed_distance + 1e-9,
-            is_close_prefix_match: best_distance < allowed_distance + 1e-9,
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_node_words(
-        &self,
-        node_idx: u32,
-        start_depth: usize,
-        input: &[char],
-        dp_start: &[f64; 32],
-        best_pref_so_far: f64,
-        prune_limit: f64,
-        prefix_only: bool,
-        dist_map: &HashMap<(char, char), CharDistanceKind>,
-        cfg: &DistanceConfig,
-        exact_distance: &mut f64,
-        best_distance: &mut f64,
-    ) {
-        let n = input.len();
-        let word_ids = &self.trie_nodes[node_idx as usize].word_ids;
-        for &wid in word_ids {
-            let w_chars = self.get_word_chars(wid);
-            let m = w_chars.len();
-            if m + DEFAULT_TOLERANCE < n {
-                continue;
-            }
-            let max_m = m.min(n + DEFAULT_TOLERANCE);
-            let mut prev = *dp_start;
-            let mut curr = [0.0_f64; 32];
-            let mut best_pref = best_pref_so_far;
-            let mut pruned = false;
-
-            for i in (start_depth + 1)..=max_m {
-                let wc = w_chars[i - 1];
-                let row_min = compute_dp_step(input, wc, i, &prev, &mut curr, dist_map, cfg);
-                if curr[n] < best_pref {
-                    best_pref = curr[n];
-                }
-                prev = curr;
-                if row_min > prune_limit {
-                    pruned = true;
-                    break;
-                }
-            }
-
-            if !pruned {
-                let full_d = if m <= max_m {
-                    prev[n]
-                } else {
-                    prev[n] + ((m - max_m) as f64) * ADD_DISTANCE
-                };
-                if full_d < *exact_distance {
-                    *exact_distance = full_d;
-                }
-            }
-            if best_pref < *best_distance {
-                *best_distance = best_pref;
-            }
-            if prefix_only && *best_distance < prune_limit {
-                return;
-            }
-        }
+        FilterEval::default()
     }
 }
 
@@ -1071,52 +889,6 @@ fn collect_char_offsets(s: &str, offsets: &mut [usize; 129]) -> Option<usize> {
     }
     offsets[n] = s.len();
     Some(n)
-}
-
-#[inline]
-fn compute_dp_step(
-    input: &[char],
-    wc: char,
-    row_idx: usize,
-    prev: &[f64; 32],
-    curr: &mut [f64; 32],
-    dist_map: &HashMap<(char, char), CharDistanceKind>,
-    cfg: &DistanceConfig,
-) -> f64 {
-    let n = input.len();
-    curr[0] = (row_idx as f64) * ADD_DISTANCE;
-    let mut row_min = curr[0];
-    for j in 1..=n {
-        let ic = input[j - 1];
-        let delete_dist = curr[j - 1] + DELETE_DISTANCE;
-        let add_dist = prev[j] + ADD_DISTANCE;
-        let change_cost = get_change_distance(ic, wc, dist_map, cfg);
-        let change_dist = prev[j - 1] + change_cost;
-        let v = delete_dist.min(add_dist).min(change_dist);
-        curr[j] = v;
-        if v < row_min {
-            row_min = v;
-        }
-    }
-    row_min
-}
-
-#[inline]
-pub fn get_change_distance(
-    a: char,
-    b: char,
-    dist_map: &HashMap<(char, char), CharDistanceKind>,
-    cfg: &DistanceConfig,
-) -> f64 {
-    if a == b {
-        return 0.0;
-    }
-    match dist_map.get(&(a, b)) {
-        Some(CharDistanceKind::AdjacentColumn) => cfg.adjacent_column_distance,
-        Some(CharDistanceKind::AdjacentRow) => cfg.adjacent_row_distance,
-        Some(CharDistanceKind::Shift) => cfg.shift_distance,
-        None => cfg.change_distance,
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1250,11 +1022,10 @@ pub struct RightLangEngine {
     pub auto_start: bool,
     pub learn_new_word: bool,
     pub show_popup: bool,
+    pub smart_caps_lock: bool,
     pub switch_buffer_shortcut: String,
     pub switch_select_shortcut: String,
     pub thai_ui: bool,
-    pub dist_config: DistanceConfig,
-    pub dist_map: HashMap<(char, char), CharDistanceKind>,
     pub eng_filter: WordDictFilter,
     pub thai_filter: WordDictFilter,
     pub active_process_name: String,
@@ -1278,7 +1049,6 @@ pub struct RightLangEngine {
 
 impl RightLangEngine {
     pub fn new() -> Self {
-        let dist_map = build_distance_map();
         let (eng_base, thai_base, eng_user, thai_user) = load_dictionaries_with_fallback();
         let eng_filter = WordDictFilter::new(Language::English, eng_base, eng_user);
         let thai_filter = WordDictFilter::new(Language::Thai, thai_base, thai_user);
@@ -1288,11 +1058,10 @@ impl RightLangEngine {
             auto_start: true,
             learn_new_word: true,
             show_popup: true,
+            smart_caps_lock: true,
             switch_buffer_shortcut: "Shift + Backspace".to_string(),
             switch_select_shortcut: "Shift + Caps Lock".to_string(),
             thai_ui: true,
-            dist_config: DistanceConfig::default(),
-            dist_map,
             eng_filter,
             thai_filter,
             active_process_name: String::new(),
@@ -1409,7 +1178,7 @@ impl RightLangEngine {
         if s.is_empty() || !has_valid_thai_sequence(s) {
             return false;
         }
-        self.thai_filter.word_set.contains(s)
+        self.thai_filter.contains_word(s)
             || (s.chars().count() >= 4 && self.thai_filter.try_compose(s))
     }
 
@@ -1422,7 +1191,7 @@ impl RightLangEngine {
             return true;
         }
         let core = strip_surrounding_punct(&lower);
-        !core.is_empty() && self.eng_filter.word_set.contains(core)
+        !core.is_empty() && self.eng_filter.contains_word(core)
     }
 
     fn find_mixed_suffix_split(
@@ -1486,7 +1255,7 @@ impl RightLangEngine {
                         continue;
                     }
                     let prefix_ok = has_valid_thai_sequence(prefix_thai)
-                        && (self.thai_filter.word_set.contains(prefix_thai)
+                        && (self.thai_filter.contains_word(prefix_thai)
                             || self.thai_filter.try_compose(prefix_thai));
                     if !prefix_ok {
                         continue;
@@ -1525,7 +1294,7 @@ impl RightLangEngine {
                         continue;
                     }
                     let suffix_th_ok = has_valid_thai_sequence(suffix_thai)
-                        && (self.thai_filter.word_set.contains(suffix_thai)
+                        && (self.thai_filter.contains_word(suffix_thai)
                             || (suffix_len >= 4 && self.thai_filter.try_compose(suffix_thai)));
                     if suffix_th_ok {
                         return Some(split);
@@ -1586,23 +1355,20 @@ impl RightLangEngine {
                 if self.active_language == Language::Thai {
                     let thai_stripped = strip_leading_open_bracket(&thai_buf);
                     let thai_is_valid = if len == 2 {
-                        (self.thai_filter.word_set.contains(&thai_buf)
+                        (self.thai_filter.contains_word(&thai_buf)
                             || (!thai_core.is_empty()
-                                && self.thai_filter.word_set.contains(thai_core)))
+                                && self.thai_filter.contains_word(thai_core)))
                             && thai_buf != "กน"
                     } else {
-                        self.thai_filter.word_set.contains(&thai_buf)
+                        self.thai_filter.contains_word(&thai_buf)
                             || (!thai_stripped.is_empty()
-                                && self.thai_filter.word_set.contains(thai_stripped))
+                                && self.thai_filter.contains_word(thai_stripped))
                             || (!thai_core.is_empty()
-                                && (self.thai_filter.word_set.contains(thai_core)
+                                && (self.thai_filter.contains_word(thai_core)
                                     || (thai_core.chars().count() >= 4
                                         && self.thai_filter.try_compose(thai_core))))
                             || (len >= 4 && self.thai_filter.try_compose(&thai_buf))
-                            || self
-                                .thai_filter
-                                .evaluate_mode(&self.dist_map, &self.dist_config, false)
-                                .is_close_match
+                            || self.thai_filter.evaluate_mode(false).is_close_match
                     };
 
                     if !thai_is_valid {
@@ -1617,14 +1383,17 @@ impl RightLangEngine {
                             !weird_case && COMMON_SHORT_EN.contains(&eng_lower.as_str())
                         } else {
                             let eng_stripped = strip_leading_open_bracket(&eng_lower);
-                            self.eng_filter.word_set.contains(&eng_lower)
+                            let en_sc = en_bigram_score(&eng_lower);
+                            let th_sc = thai_bigram_score(&thai_buf);
+                            let bigram_en = len >= 5
+                                && eng_lower.bytes().all(|b| b.is_ascii_alphabetic())
+                                && en_sc >= 16
+                                && en_sc >= th_sc + 12;
+                            self.eng_filter.contains_word(&eng_lower)
                                 || (!eng_stripped.is_empty()
-                                    && self.eng_filter.word_set.contains(eng_stripped))
-                                || (len >= 4
-                                    && self
-                                        .eng_filter
-                                        .evaluate_mode(&self.dist_map, &self.dist_config, false)
-                                        .is_close_match)
+                                    && self.eng_filter.contains_word(eng_stripped))
+                                || (len >= 4 && self.eng_filter.evaluate_mode(false).is_close_match)
+                                || bigram_en
                         };
 
                         if eng_is_valid {
@@ -1644,24 +1413,31 @@ impl RightLangEngine {
                     }
                 } else if self.active_language == Language::English && !is_url_or_code {
                     let max_diacritics = (len * 2) / 3 + 1;
-                    let thai_stripped = strip_leading_open_bracket(&thai_buf);
-                    let thai_is_exact = (self.thai_vowels + self.thai_tone_marks) <= max_diacritics
-                        && has_valid_thai_sequence(&thai_buf)
-                        && (self.thai_filter.word_set.contains(&thai_buf)
-                            || (len >= 4 && self.thai_filter.try_compose(&thai_buf))
+                    let thai_candidate = if self.smart_caps_lock
+                        && is_all_caps_ascii_word(&self.eng_filter.buffer)
+                    {
+                        convert_string_language_smart(&self.eng_filter.buffer, true)
+                    } else {
+                        thai_buf.clone()
+                    };
+                    let thai_stripped = strip_leading_open_bracket(&thai_candidate);
+                    let cand_diacritics = thai_candidate
+                        .chars()
+                        .filter(|&c| is_thai_vowel_char(c) || is_thai_tone_char(c))
+                        .count();
+                    let thai_is_exact = cand_diacritics <= max_diacritics
+                        && has_valid_thai_sequence(&thai_candidate)
+                        && (self.thai_filter.contains_word(&thai_candidate)
+                            || (len >= 4 && self.thai_filter.try_compose(&thai_candidate))
                             || (!thai_stripped.is_empty()
-                                && (self.thai_filter.word_set.contains(thai_stripped)
+                                && (self.thai_filter.contains_word(thai_stripped)
                                     || (thai_stripped.chars().count() >= 4
                                         && self.thai_filter.try_compose(thai_stripped)))));
 
                     if thai_is_exact {
-                        let eng_is_valid = self.eng_filter.word_set.contains(&eng_lower)
-                            || (!eng_core.is_empty() && self.eng_filter.word_set.contains(eng_core))
-                            || (len >= 4
-                                && self
-                                    .eng_filter
-                                    .evaluate_mode(&self.dist_map, &self.dist_config, false)
-                                    .is_close_match);
+                        let eng_is_valid = self.eng_filter.contains_word(&eng_lower)
+                            || (!eng_core.is_empty() && self.eng_filter.contains_word(eng_core))
+                            || (len >= 4 && self.eng_filter.evaluate_mode(false).is_close_match);
 
                         if !eng_is_valid {
                             self.eng_filter.buffer.push(' ');
@@ -1699,10 +1475,7 @@ impl RightLangEngine {
 
             if eff_mode == CorrectionMode::Online && self.learn_new_word && self.learn_this {
                 if !self.just_auto_switched_midword
-                    && !self
-                        .eng_filter
-                        .evaluate_mode(&self.dist_map, &self.dist_config, false)
-                        .is_close_match
+                    && !self.eng_filter.evaluate_mode(false).is_close_match
                     && !self.thai_filter.try_compose(&self.thai_filter.buffer)
                 {
                     self.learn_current_word();
@@ -1775,7 +1548,7 @@ impl RightLangEngine {
             return None;
         }
 
-        let max_t = self.dist_config.max_threshold;
+        let max_t = DEFAULT_MAX_THRESHOLD;
         if self.just_auto_switched_midword {
             if len > max_t && self.active_language == Language::English {
                 self.learn_this = true;
@@ -1790,18 +1563,13 @@ impl RightLangEngine {
             } else if len != max_t {
                 self.eng_filter.contains_lower(&self.eng_filter.buffer)
             } else {
-                self.eng_filter
-                    .evaluate_mode(&self.dist_map, &self.dist_config, true)
-                    .is_close_prefix_match
+                self.eng_filter.evaluate_mode(true).is_close_prefix_match
             };
             let check_th = en_match
                 || (len >= 6
                     && tail_is_ascii_alpha(&self.eng_filter.buffer, DEFAULT_MIN_MIDWORD_LEN));
             if check_th {
-                let th_close_pref = self
-                    .thai_filter
-                    .evaluate_mode(&self.dist_map, &self.dist_config, true)
-                    .is_close_prefix_match;
+                let th_close_pref = self.thai_filter.evaluate_mode(true).is_close_prefix_match;
                 if !th_close_pref && en_match {
                     self.switch_buffer_to(Language::English, NotificationKind::AutoCorrection);
                     let rep = self.pending_os_replacement.take();
@@ -1826,33 +1594,41 @@ impl RightLangEngine {
                 }
             }
         } else {
-            let th_valid_seq = has_valid_thai_sequence(&self.thai_filter.buffer);
+            let smart_all_caps =
+                self.smart_caps_lock && is_all_caps_ascii_word(&self.eng_filter.buffer);
+            let th_cand = if smart_all_caps {
+                convert_string_language_smart(&self.eng_filter.buffer, true)
+            } else {
+                self.thai_filter.buffer.clone()
+            };
+            let th_valid_seq = has_valid_thai_sequence(&th_cand);
             let th_match = if !th_valid_seq {
                 false
             } else if len != max_t {
-                self.thai_filter.word_set.contains(&self.thai_filter.buffer)
-                    || self.thai_filter.try_compose(&self.thai_filter.buffer)
+                self.thai_filter.contains_word(&th_cand) || self.thai_filter.try_compose(&th_cand)
+            } else if smart_all_caps {
+                self.thai_filter.contains_word(&th_cand)
+                    || self.thai_filter.has_prefix(&th_cand)
+                    || self.thai_filter.try_compose_prefix(&th_cand)
             } else {
-                self.thai_filter
-                    .evaluate_mode(&self.dist_map, &self.dist_config, true)
-                    .is_close_prefix_match
+                self.thai_filter.evaluate_mode(true).is_close_prefix_match
             };
             let max_diacritics = (len * 2) / 3 + 1;
-            let check_en =
-                (th_match && (self.thai_vowels + self.thai_tone_marks) <= max_diacritics)
-                    || len >= 6;
+            let cand_diacritics = if smart_all_caps {
+                th_cand
+                    .chars()
+                    .filter(|&c| is_thai_vowel_char(c) || is_thai_tone_char(c))
+                    .count()
+            } else {
+                self.thai_vowels + self.thai_tone_marks
+            };
+            let check_en = (th_match && cand_diacritics <= max_diacritics) || len >= 6;
             if check_en {
                 let en_core = strip_surrounding_punct(&eng_lower);
                 let en_close_pref = (!en_core.is_empty()
-                    && self.eng_filter.word_set.contains(en_core))
-                    || self
-                        .eng_filter
-                        .evaluate_mode(&self.dist_map, &self.dist_config, true)
-                        .is_close_prefix_match;
-                if !en_close_pref
-                    && th_match
-                    && (self.thai_vowels + self.thai_tone_marks) <= max_diacritics
-                {
+                    && self.eng_filter.contains_word(en_core))
+                    || self.eng_filter.evaluate_mode(true).is_close_prefix_match;
+                if !en_close_pref && th_match && cand_diacritics <= max_diacritics {
                     self.switch_buffer_to(Language::Thai, NotificationKind::AutoCorrection);
                     let rep = self.pending_os_replacement.take();
                     self.clear_current_word();
@@ -1890,7 +1666,13 @@ impl RightLangEngine {
         };
         let to_str = match target_lang {
             Language::English => self.eng_filter.buffer.clone(),
-            Language::Thai => self.thai_filter.buffer.clone(),
+            Language::Thai => {
+                if self.smart_caps_lock && is_all_caps_ascii_word(&self.eng_filter.buffer) {
+                    convert_string_language_smart(&self.eng_filter.buffer, true)
+                } else {
+                    self.thai_filter.buffer.clone()
+                }
+            }
         };
         if from_str.is_empty() {
             return;
@@ -2059,7 +1841,7 @@ impl RightLangEngine {
             Language::Thai => {
                 let trimmed = self.thai_filter.buffer.trim_end_matches(THAI_TRIM_END);
                 let chars: Vec<char> = trimmed.chars().collect();
-                let take_n = chars.len().min(self.dist_config.max_threshold);
+                let take_n = chars.len().min(DEFAULT_MAX_THRESHOLD);
                 let w: String = chars[..take_n].iter().collect();
                 if take_n >= DEFAULT_MIN_MIDWORD_LEN
                     && is_sane_user_word_th(&w)
@@ -2123,6 +1905,8 @@ impl RightLangEngine {
                         } else {
                             CorrectionMode::Online
                         };
+                    } else if let Some(rest) = t.strip_prefix("smart-caps ") {
+                        self.smart_caps_lock = !rest.trim().eq_ignore_ascii_case("off");
                     }
                 }
                 _ => {}
@@ -2162,6 +1946,10 @@ impl RightLangEngine {
             CorrectionMode::Disabled => "disabled",
         };
         cfg_lines.push(format!("mode {mode_val}"));
+        cfg_lines.push(format!(
+            "smart-caps {}",
+            if self.smart_caps_lock { "on" } else { "off" }
+        ));
         cfg_lines.join("\r\n")
     }
 
@@ -2221,8 +2009,6 @@ pub fn extract_embedded_data_to_dir(install_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(&dict_dir).map_err(|e| e.to_string())?;
 
     let files: &[(&Path, &str, &str)] = &[
-        (&data_dir, "adjacent-column.txt", EMBEDDED_ADJACENT_COL),
-        (&data_dir, "shift.txt", EMBEDDED_SHIFT),
         (&dict_dir, "eng.txt", EMBEDDED_ENG_DICT),
         (&dict_dir, "thai.txt", EMBEDDED_THAI_DICT),
         (&dict_dir, "user.en.txt", EMBEDDED_USER_EN),
@@ -2236,31 +2022,6 @@ pub fn extract_embedded_data_to_dir(install_dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub fn build_distance_map() -> HashMap<(char, char), CharDistanceKind> {
-    let mut map = HashMap::with_capacity(256);
-    let base = active_storage_dir();
-    let col_raw = fs::read_to_string(base.join("data").join("adjacent-column.txt"))
-        .unwrap_or_else(|_| EMBEDDED_ADJACENT_COL.to_string());
-    let shift_raw = fs::read_to_string(base.join("data").join("shift.txt"))
-        .unwrap_or_else(|_| EMBEDDED_SHIFT.to_string());
-
-    for line in col_raw.lines() {
-        let chars: Vec<char> = line.trim().chars().collect();
-        if chars.len() >= 2 {
-            map.insert((chars[0], chars[1]), CharDistanceKind::AdjacentColumn);
-            map.insert((chars[1], chars[0]), CharDistanceKind::AdjacentColumn);
-        }
-    }
-    for line in shift_raw.lines() {
-        let chars: Vec<char> = line.trim().chars().collect();
-        if chars.len() >= 2 {
-            map.insert((chars[0], chars[1]), CharDistanceKind::Shift);
-            map.insert((chars[1], chars[0]), CharDistanceKind::Shift);
-        }
-    }
-    map
 }
 
 fn parse_lines(raw: &str) -> Vec<String> {
@@ -2977,5 +2738,98 @@ mod tests {
         let read_back = fs::read_to_string(&tmp_file).expect("read back");
         assert_eq!(read_back, serialized2);
         let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn test_compact_arena_exact_prefix_and_user_word() {
+        let mut f = WordDictFilter::new(
+            Language::Thai,
+            vec!["สวัสดี".into(), "สบายดี".into(), "ทดสอบ".into()],
+            vec![],
+        );
+        assert!(f.contains_word("สวัสดี"));
+        assert!(!f.contains_word("สวัส"));
+        assert!(f.has_prefix("สวัส"));
+        assert!(!f.has_prefix("กขค"));
+        assert!(f.add_user_word("คีย์สวิตช์"));
+        assert!(f.contains_word("คีย์สวิตช์"));
+        assert!(f.has_prefix("คีย์"));
+        assert!(!f.add_user_word("คีย์สวิตช์"));
+    }
+
+    #[test]
+    fn test_smart_caps_lock_hello_to_thai_and_shift_preserved() {
+        assert!(is_all_caps_ascii_word("HELLO"));
+        assert!(is_all_caps_ascii_word("DISCORD"));
+        assert!(!is_all_caps_ascii_word("Hello"));
+        assert!(!is_all_caps_ascii_word("E"));
+        assert_eq!(convert_string_language_smart("HELLO", true), "้ำสสน");
+        assert_eq!(convert_string_language_smart("E", true), "ฎ");
+        assert_eq!(convert_string_language_smart("HELLO", false), "็ฎศศฯ");
+        assert_eq!(
+            vk_to_us_char_for_lang(0x48, false, true, Language::Thai, true),
+            Some('h')
+        );
+        assert_eq!(
+            vk_to_us_char_for_lang(0x45, true, false, Language::Thai, true),
+            Some('E')
+        );
+        assert_eq!(
+            vk_to_us_char_for_lang(0x48, false, true, Language::English, true),
+            Some('H')
+        );
+        let mut eng = make_test_engine();
+        eng.active_language = Language::English;
+        for ch in "HELLO".chars() {
+            let _ = eng.process_keystroke(ch);
+        }
+        let rep = eng
+            .trigger_shift_backspace()
+            .expect("Shift+Backspace should convert HELLO to unshifted Thai");
+        assert_eq!(rep.target_lang, Language::Thai);
+        assert_eq!(rep.replacement_text, "้ำสสน");
+    }
+
+    #[test]
+    fn test_bigram_scorer_and_smart_caps_config_roundtrip() {
+        assert!(en_bigram_score("discord") > en_bigram_score("rskdqpz"));
+        assert!(thai_bigram_score("สวัสดี") > thai_bigram_score("็ฎศศฯ"));
+        let mut eng = make_test_engine();
+        assert!(eng.smart_caps_lock);
+        eng.smart_caps_lock = false;
+        let cfg = eng.format_config_str();
+        assert!(cfg.contains("smart-caps off"));
+        let mut eng2 = make_test_engine();
+        eng2.load_config_str(&cfg);
+        assert!(!eng2.smart_caps_lock);
+    }
+
+    #[test]
+    fn test_all_caps_thai_auto_switch_and_bigram_unknown_en() {
+        let mut eng = make_test_engine();
+        eng.active_language = Language::English;
+        let mut switched = None;
+        for ch in "L;YLFU".chars() {
+            if let Some(r) = eng.process_keystroke(ch) {
+                switched = Some(r);
+                break;
+            }
+        }
+        let rep = switched.expect("L;YLFU with smart caps lock should auto-switch to Thai");
+        assert_eq!(rep.target_lang, Language::Thai);
+        assert_eq!(rep.replacement_text, "สวัสดี");
+
+        let mut eng2 = make_test_engine();
+        eng2.active_language = Language::Thai;
+        let mut switched2 = None;
+        for ch in "verstalon ".chars() {
+            if let Some(r) = eng2.process_keystroke(ch) {
+                switched2 = Some(r);
+                break;
+            }
+        }
+        let rep2 = switched2.expect("Unknown English word with strong EN bigrams should switch at space");
+        assert_eq!(rep2.target_lang, Language::English);
+        assert_eq!(rep2.replacement_text, "verstalon ");
     }
 }
