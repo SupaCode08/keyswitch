@@ -11,7 +11,7 @@ use engine::{
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -65,6 +65,8 @@ static ACTIVE_BUF_SC: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_SEL_SC: AtomicU8 = AtomicU8::new(0);
 static MAIN_HWND_ATOM: AtomicUsize = AtomicUsize::new(0);
 static TOAST_HWND_ATOM: AtomicUsize = AtomicUsize::new(0);
+static LAST_CAPS_RELEASE_MS: AtomicU64 = AtomicU64::new(0);
+static BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 static HOOK_TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
 static GLOBAL_APP_STATE: OnceLock<Arc<Mutex<AppUiState>>> = OnceLock::new();
 static DEFERRED_KEYS: Mutex<Vec<(DeferredKey, usize)>> = Mutex::new(Vec::new());
@@ -276,29 +278,39 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &mut nid);
 }
 
-unsafe fn show_native_tray_popup_menu(hwnd: HWND, eng: &RightLangEngine) {
+#[derive(Clone, Copy)]
+struct TrayMenuSnap {
+    thai_ui: bool,
+    mode: CorrectionMode,
+    smart_caps_lock: bool,
+    show_popup: bool,
+    learn_new_word: bool,
+    auto_start: bool,
+}
+
+unsafe fn show_native_tray_popup_menu(hwnd: HWND, snap: TrayMenuSnap) {
     let hmenu = CreatePopupMenu();
     if hmenu.is_null() {
         return;
     }
-    let th = eng.thai_ui;
+    let th = snap.thai_ui;
     let chk = |b: bool| MF_STRING | if b { MF_CHECKED } else { MF_UNCHECKED };
 
     AppendMenuW(
         hmenu,
-        chk(eng.mode == CorrectionMode::Online),
+        chk(snap.mode == CorrectionMode::Online),
         CMD_MODE_ONLINE,
         to_wstring(if th { "แก้ไขอัตโนมัติ (Online)" } else { "Auto Mode (Online)" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
-        chk(eng.mode == CorrectionMode::Offline),
+        chk(snap.mode == CorrectionMode::Offline),
         CMD_MODE_OFFLINE,
         to_wstring(if th { "แก้ไขโดยผู้ใช้ (Offline)" } else { "Manual Mode (Offline)" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
-        chk(eng.mode == CorrectionMode::Disabled),
+        chk(snap.mode == CorrectionMode::Disabled),
         CMD_MODE_DISABLED,
         to_wstring(if th { "ไม่ใช้งาน" } else { "Disabled" }).as_ptr(),
     );
@@ -307,7 +319,7 @@ unsafe fn show_native_tray_popup_menu(hwnd: HWND, eng: &RightLangEngine) {
 
     AppendMenuW(
         hmenu,
-        chk(eng.smart_caps_lock),
+        chk(snap.smart_caps_lock),
         CMD_TOGGLE_SMART_CAPS,
         to_wstring(if th {
             "Smart Caps Lock (ไทยไม่ติด Caps)"
@@ -318,19 +330,19 @@ unsafe fn show_native_tray_popup_menu(hwnd: HWND, eng: &RightLangEngine) {
     );
     AppendMenuW(
         hmenu,
-        chk(eng.show_popup),
+        chk(snap.show_popup),
         CMD_TOGGLE_POPUP,
         to_wstring(if th { "แสดงแจ้งเตือนเมื่อสลับภาษา" } else { "Show Notifications" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
-        chk(eng.learn_new_word),
+        chk(snap.learn_new_word),
         CMD_TOGGLE_LEARN,
         to_wstring(if th { "เรียนรู้คำใหม่อัตโนมัติ" } else { "Learn New Words" }).as_ptr(),
     );
     AppendMenuW(
         hmenu,
-        chk(eng.auto_start),
+        chk(snap.auto_start),
         CMD_TOGGLE_AUTOSTART,
         to_wstring(if th { "เริ่มเมื่อเปิดเครื่อง" } else { "Auto Start" }).as_ptr(),
     );
@@ -515,9 +527,15 @@ unsafe extern "system" fn toast_wnd_proc(
             let mut clicked_undo = false;
             if let Some(arc) = GLOBAL_APP_STATE.get() {
                 if let Ok(mut st) = arc.lock() {
-                    if pt_in_rect((x, y), &st.toast_undo_rect) {
+                    let is_status = st
+                        .engine
+                        .notification
+                        .as_ref()
+                        .map(|n| n.kind == NotificationKind::Status)
+                        .unwrap_or(false);
+                    if !is_status && pt_in_rect((x, y), &st.toast_undo_rect) {
                         clicked_undo = true;
-                    } else if pt_in_rect((x, y), &st.toast_mute_rect) {
+                    } else if !is_status && pt_in_rect((x, y), &st.toast_mute_rect) {
                         st.engine.show_popup = false;
                         let _ = st.engine.save_config_only();
                     }
@@ -578,35 +596,54 @@ unsafe extern "system" fn toast_wnd_proc(
                 draw_text_left(hdc, 14, 32, 222, 24, &notif.message, RGB(15, 15, 15));
 
                 SelectObject(hdc, hf_sm as HGDIOBJ);
-                let undo_rc = RECT {
-                    left: 14,
-                    top: 60,
-                    right: 116,
-                    bottom: 82,
-                };
-                draw_border_rect(hdc, &undo_rc, RGB(246, 242, 180), RGB(175, 165, 110));
-                draw_text_center(
-                    hdc,
-                    &undo_rc,
-                    if th { "ยกเลิก (Undo)" } else { "Undo" },
-                    RGB(14, 90, 145),
-                );
-                let mute_rc = RECT {
-                    left: 124,
-                    top: 60,
-                    right: 238,
-                    bottom: 82,
-                };
-                draw_text_center(
-                    hdc,
-                    &mute_rc,
-                    if th {
-                        "ไม่ต้องแจ้งเตือนอีก"
-                    } else {
-                        "Don't show again"
-                    },
-                    RGB(110, 102, 70),
-                );
+                if notif.kind != NotificationKind::Status {
+                    let undo_rc = RECT {
+                        left: 14,
+                        top: 60,
+                        right: 116,
+                        bottom: 82,
+                    };
+                    draw_border_rect(hdc, &undo_rc, RGB(246, 242, 180), RGB(175, 165, 110));
+                    draw_text_center(
+                        hdc,
+                        &undo_rc,
+                        if th { "ยกเลิก (Undo)" } else { "Undo" },
+                        RGB(14, 90, 145),
+                    );
+                    let mute_rc = RECT {
+                        left: 124,
+                        top: 60,
+                        right: 238,
+                        bottom: 82,
+                    };
+                    draw_text_center(
+                        hdc,
+                        &mute_rc,
+                        if th {
+                            "ไม่ต้องแจ้งเตือนอีก"
+                        } else {
+                            "Don't show again"
+                        },
+                        RGB(110, 102, 70),
+                    );
+                } else {
+                    let hint_rc = RECT {
+                        left: 14,
+                        top: 60,
+                        right: 236,
+                        bottom: 82,
+                    };
+                    draw_text_center(
+                        hdc,
+                        &hint_rc,
+                        if th {
+                            "คลิกขวาไอคอนที่ System Tray เพื่อตั้งค่า"
+                        } else {
+                            "Right-click Tray icon for settings"
+                        },
+                        RGB(110, 102, 70),
+                    );
+                }
             }
 
             SelectObject(hdc, old);
@@ -630,10 +667,18 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TRAYICON => {
             let ev = (l_param & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-                if let Some(arc) = GLOBAL_APP_STATE.get() {
-                    if let Ok(st) = arc.lock() {
-                        show_native_tray_popup_menu(hwnd, &st.engine);
-                    }
+                let snap = GLOBAL_APP_STATE.get().and_then(|arc| {
+                    arc.lock().ok().map(|st| TrayMenuSnap {
+                        thai_ui: st.engine.thai_ui,
+                        mode: st.engine.mode,
+                        smart_caps_lock: st.engine.smart_caps_lock,
+                        show_popup: st.engine.show_popup,
+                        learn_new_word: st.engine.learn_new_word,
+                        auto_start: st.engine.auto_start,
+                    })
+                });
+                if let Some(s) = snap {
+                    show_native_tray_popup_menu(hwnd, s);
                 }
             }
             0
@@ -691,13 +736,15 @@ unsafe extern "system" fn main_wnd_proc(
                     apply_windows_autostart_registry(new_as);
                 }
                 CMD_TOGGLE_UI_LANG => {
-                    if let Some(arc) = GLOBAL_APP_STATE.get() {
-                        if let Ok(mut st) = arc.lock() {
+                    let mode_opt = GLOBAL_APP_STATE.get().and_then(|arc| {
+                        arc.lock().ok().map(|mut st| {
                             st.engine.thai_ui = !st.engine.thai_ui;
-                            let mode = st.engine.mode;
                             let _ = st.engine.save_config_only();
-                            add_or_update_tray_icon(hwnd, mode, false);
-                        }
+                            st.engine.mode
+                        })
+                    });
+                    if let Some(mode) = mode_opt {
+                        add_or_update_tray_icon(hwnd, mode, false);
                     }
                 }
                 CMD_SHOW_STATUS => {
@@ -710,10 +757,10 @@ unsafe extern "system" fn main_wnd_proc(
                                 format!("Running ({mode_label})")
                             };
                             st.engine.notification = Some(NotificationBanner {
-                                kind: NotificationKind::ManualCorrection,
+                                kind: NotificationKind::Status,
                                 message: msg_txt,
                                 opacity: 0.94,
-                                remaining_ms: 2000.0,
+                                remaining_ms: 2200.0,
                             });
                             st.engine.mode
                         })
@@ -755,11 +802,12 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_TIMER if w_param == TIMER_TRAY_RETRY => {
-            if let Some(arc) = GLOBAL_APP_STATE.get() {
-                if let Ok(st) = arc.lock() {
-                    if add_or_update_tray_icon(hwnd, st.engine.mode, true) {
-                        KillTimer(hwnd, TIMER_TRAY_RETRY);
-                    }
+            let mode_opt = GLOBAL_APP_STATE
+                .get()
+                .and_then(|arc| arc.lock().ok().map(|st| st.engine.mode));
+            if let Some(mode) = mode_opt {
+                if add_or_update_tray_icon(hwnd, mode, true) {
+                    KillTimer(hwnd, TIMER_TRAY_RETRY);
                 }
             }
             0
@@ -773,11 +821,12 @@ unsafe extern "system" fn main_wnd_proc(
         _ => {
             let tbc = WM_TASKBARCREATED.load(Ordering::Relaxed);
             if tbc != 0 && msg == tbc {
-                if let Some(arc) = GLOBAL_APP_STATE.get() {
-                    if let Ok(st) = arc.lock() {
-                        if !add_or_update_tray_icon(hwnd, st.engine.mode, true) {
-                            SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
-                        }
+                let mode_opt = GLOBAL_APP_STATE
+                    .get()
+                    .and_then(|arc| arc.lock().ok().map(|st| st.engine.mode));
+                if let Some(mode) = mode_opt {
+                    if !add_or_update_tray_icon(hwnd, mode, true) {
+                        SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
                     }
                 }
                 return 0;
@@ -899,6 +948,22 @@ unsafe fn release_caps_lock_if_on() {
     if !SMART_CAPS_ENABLED.load(Ordering::Relaxed) || (GetKeyState(VK_CAPITAL) & 1) == 0 {
         return;
     }
+    let any_mod = (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0;
+    if any_mod {
+        return;
+    }
+    let now_ms = BOOT_INSTANT
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let prev_ms = LAST_CAPS_RELEASE_MS.load(Ordering::Acquire);
+    if now_ms.saturating_sub(prev_ms) < 200 {
+        return;
+    }
+    LAST_CAPS_RELEASE_MS.store(now_ms, Ordering::Release);
     let scan = MapVirtualKeyW(VK_CAPITAL as u32, 0) as u16;
     let mut inputs: [INPUT; 2] = std::mem::zeroed();
     inputs[0].type_ = INPUT_KEYBOARD;
@@ -912,10 +977,10 @@ unsafe fn release_caps_lock_if_on() {
 }
 
 unsafe fn switch_windows_input_language(hwnd: HWND, target_lang: Language) {
-    if target_lang == Language::Thai {
-        release_caps_lock_if_on();
-    }
     if detect_window_input_language(hwnd) == target_lang {
+        if target_lang == Language::Thai {
+            release_caps_lock_if_on();
+        }
         return;
     }
 
@@ -1254,6 +1319,9 @@ unsafe fn execute_os_replacement(
     }
 
     switch_windows_input_language(hwnd, rep.target_lang);
+    if chromium {
+        std::thread::sleep(std::time::Duration::from_millis(6));
+    }
     send_unicode_text(&plan.base_text);
     std::thread::sleep(std::time::Duration::from_millis(if chromium { 4 } else { 2 }));
 
@@ -1499,13 +1567,7 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                         Some((t, lang)) if hwnd == last_fg && t.elapsed().as_millis() < 60 => lang,
                         _ => detect_window_input_language(fg),
                     };
-                    if os_lang == Language::Thai
-                        && SMART_CAPS_ENABLED.load(Ordering::Relaxed)
-                        && (GetKeyState(VK_CAPITAL) & 1) != 0
-                    {
-                        release_caps_lock_if_on();
-                    }
-                    let rep_opt = if let Ok(mut st) = worker_state.lock() {
+                    let (rep_opt, allow_smart_caps) = if let Ok(mut st) = worker_state.lock() {
                         if hwnd != last_fg {
                             st.engine.reset_all_buffers();
                             last_fg = hwnd;
@@ -1517,10 +1579,18 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                             st.engine.clear_current_word();
                         }
                         st.engine.active_language = os_lang;
-                        st.engine.process_keystroke(us_char)
+                        let allow_caps = st.engine.effective_mode() != CorrectionMode::Disabled;
+                        (st.engine.process_keystroke(us_char), allow_caps)
                     } else {
-                        None
+                        (None, false)
                     };
+                    if allow_smart_caps
+                        && os_lang == Language::Thai
+                        && SMART_CAPS_ENABLED.load(Ordering::Relaxed)
+                        && (GetKeyState(VK_CAPITAL) & 1) != 0
+                    {
+                        release_caps_lock_if_on();
+                    }
                     if let Some(rep) = rep_opt {
                         dispatch_replacement(
                             fg,
@@ -1587,15 +1657,27 @@ fn start_keyboard_worker_and_hook(state_arc: Arc<Mutex<AppUiState>>) {
                 HookEvent::CheckCapsOnSwitch { hwnd } => {
                     last_switch_at = None;
                     is_first_word_in_field = true;
-                    if let Ok(mut st) = worker_state.lock() {
+                    let allow_caps = if let Ok(mut st) = worker_state.lock() {
+                        if hwnd != last_fg {
+                            last_fg = hwnd;
+                            last_proc_name = query_foreground_process_name(hwnd as HWND);
+                            st.engine.set_active_process(&last_proc_name);
+                        }
                         st.engine.reset_all_buffers();
-                    }
-                    if SMART_CAPS_ENABLED.load(Ordering::Relaxed)
+                        st.engine.effective_mode() != CorrectionMode::Disabled
+                    } else {
+                        false
+                    };
+                    if allow_caps
+                        && SMART_CAPS_ENABLED.load(Ordering::Relaxed)
                         && (GetKeyState(VK_CAPITAL) & 1) != 0
                     {
-                        std::thread::sleep(std::time::Duration::from_millis(35));
-                        if detect_window_input_language(hwnd as HWND) == Language::Thai {
-                            release_caps_lock_if_on();
+                        for _ in 0..4 {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            if detect_window_input_language(hwnd as HWND) == Language::Thai {
+                                release_caps_lock_if_on();
+                                break;
+                            }
                         }
                     }
                 }
@@ -1720,16 +1802,6 @@ unsafe extern "system" fn low_level_kbd_proc(
             let fg_hwnd = GetForegroundWindow() as usize;
 
             if is_modifier_vk(vk) {
-                if smart_caps && caps_on {
-                    let hk = read_windows_lang_hotkey();
-                    let is_mod_switch = (hk == 1 && alt_down && shift_down)
-                        || (hk == 2 && ctrl_down && shift_down);
-                    if is_mod_switch {
-                        if let Some(tx) = HOOK_TX.get() {
-                            let _ = tx.send(HookEvent::CheckCapsOnSwitch { hwnd: fg_hwnd });
-                        }
-                    }
-                }
                 return CallNextHookEx(null_mut(), n_code, w_param, l_param);
             }
 
@@ -1820,8 +1892,12 @@ unsafe extern "system" fn low_level_kbd_proc(
                     }
 
                     let is_win_space = win_down && vk == VK_SPACE as u32;
-                    let is_tilde_switch =
-                        vk == VK_OEM_3 as u32 && !shift_down && read_windows_lang_hotkey() == 4;
+                    let is_tilde_switch = !ctrl_down
+                        && !alt_down
+                        && !win_down
+                        && !shift_down
+                        && vk == VK_OEM_3 as u32
+                        && read_windows_lang_hotkey() == 4;
 
                     if is_win_space || is_tilde_switch {
                         let _ = tx.send(HookEvent::CheckCapsOnSwitch { hwnd: fg_hwnd });

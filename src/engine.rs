@@ -896,6 +896,7 @@ pub enum NotificationKind {
     AutoCorrection,
     ManualCorrection,
     NewWordLearned,
+    Status,
 }
 
 impl NotificationKind {
@@ -904,9 +905,11 @@ impl NotificationKind {
             (NotificationKind::AutoCorrection, false) => "KeySwitch — Auto Switched",
             (NotificationKind::ManualCorrection, false) => "KeySwitch — Manual Switch",
             (NotificationKind::NewWordLearned, false) => "KeySwitch — Learned Word",
+            (NotificationKind::Status, false) => "KeySwitch — Status",
             (NotificationKind::AutoCorrection, true) => "KeySwitch — เปลี่ยนภาษาอัตโนมัติ",
             (NotificationKind::ManualCorrection, true) => "KeySwitch — เปลี่ยนภาษาด้วยตนเอง",
             (NotificationKind::NewWordLearned, true) => "KeySwitch — เรียนรู้คำใหม่",
+            (NotificationKind::Status, true) => "KeySwitch — สถานะ",
         }
     }
 }
@@ -1718,7 +1721,14 @@ impl RightLangEngine {
         let thai_suffix: String = self.thai_filter.buffer.chars().skip(split_idx).collect();
         let (from_str, to_str) = match target_lang {
             Language::English => (thai_suffix, eng_suffix),
-            Language::Thai => (eng_suffix, thai_suffix),
+            Language::Thai => {
+                let target_th = if self.smart_caps_lock && is_all_caps_ascii_word(&eng_suffix) {
+                    convert_string_language_smart(&eng_suffix, true)
+                } else {
+                    thai_suffix
+                };
+                (eng_suffix, target_th)
+            }
         };
         if from_str.is_empty() {
             return;
@@ -1826,6 +1836,16 @@ impl RightLangEngine {
         }
     }
 
+    pub fn current_thai_word_for_learning(&self) -> String {
+        let src = if self.smart_caps_lock && is_all_caps_ascii_word(&self.eng_filter.buffer) {
+            convert_string_language_smart(&self.eng_filter.buffer, true)
+        } else {
+            self.thai_filter.buffer.clone()
+        };
+        let trimmed = src.trim_end_matches(THAI_TRIM_END);
+        trimmed.chars().take(DEFAULT_MAX_THRESHOLD).collect()
+    }
+
     fn learn_current_word(&mut self) {
         match self.active_language {
             Language::English => {
@@ -1839,11 +1859,8 @@ impl RightLangEngine {
                 }
             }
             Language::Thai => {
-                let trimmed = self.thai_filter.buffer.trim_end_matches(THAI_TRIM_END);
-                let chars: Vec<char> = trimmed.chars().collect();
-                let take_n = chars.len().min(DEFAULT_MAX_THRESHOLD);
-                let w: String = chars[..take_n].iter().collect();
-                if take_n >= DEFAULT_MIN_MIDWORD_LEN
+                let w = self.current_thai_word_for_learning();
+                if w.chars().count() >= DEFAULT_MIN_MIDWORD_LEN
                     && is_sane_user_word_th(&w)
                     && self.thai_filter.add_user_word(&w)
                 {
@@ -2831,5 +2848,33 @@ mod tests {
         let rep2 = switched2.expect("Unknown English word with strong EN bigrams should switch at space");
         assert_eq!(rep2.target_lang, Language::English);
         assert_eq!(rep2.replacement_text, "verstalon ");
+    }
+
+    #[test]
+    fn test_smart_caps_learn_word_suffix_and_status_kind() {
+        assert_eq!(NotificationKind::Status.title(true), "KeySwitch — สถานะ");
+        assert_eq!(NotificationKind::Status.title(false), "KeySwitch — Status");
+
+        let mut eng = make_test_engine();
+        eng.active_language = Language::English;
+        eng.eng_filter.buffer = "testL;YLFU".to_string();
+        eng.thai_filter.buffer = convert_string_language("testL;YLFU");
+        eng.char_counts = vec![1; 10];
+        eng.switch_buffer_suffix_to(4, Language::Thai, NotificationKind::ManualCorrection);
+        let rep = eng
+            .pending_os_replacement
+            .take()
+            .expect("suffix switch should emit replacement");
+        assert_eq!(rep.replacement_text, "สวัสดี");
+
+        let mut eng2 = make_test_engine();
+        eng2.active_language = Language::English;
+        for ch in "ASDF".chars() {
+            let _ = eng2.process_keystroke(ch);
+        }
+        eng2.switch_buffer_to(Language::Thai, NotificationKind::ManualCorrection);
+        assert_eq!(eng2.active_language, Language::Thai);
+        let learned_cand = eng2.current_thai_word_for_learning();
+        assert_eq!(learned_cand, "ฟหกด");
     }
 }
